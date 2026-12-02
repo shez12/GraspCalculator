@@ -1,0 +1,22 @@
+{
+  "flashlight__use": 0.6,
+  "flashlight__handover_head": 0.35,
+  "fryingpan__use": 0.6,
+  "fryingpan__handover_rim": 0.05,
+  "hammer__use": 0.6,
+  "hammer__handover_head": 0.3,
+  "knife__use": 0.6,
+  "knife__handover_choke": 0.6,
+  "pincer__use": 0.6,
+  "pincer__handover_jaws": 0.55,
+  "power_drill__use": 0.6,
+  "power_drill__handover_barrel": 0.2,
+  "screwdriver__use": 0.6,
+  "screwdriver__handover_shaft": 0.35,
+  "toothbrush__use": 0.6,
+  "toothbrush__handover_tail": 0.0,
+  "trigger_sprayer__use": 0.6,
+  "trigger_sprayer__handover_base": 0.0,
+  "wrench__use": 0.6,
+  "wrench__handover_head": 0.2
+}
