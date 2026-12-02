@@ -1,0 +1,319 @@
+{
+  "schema": "multi_ref_v1",
+  "num_categories": 10,
+  "num_refs": 20,
+  "categories": [
+    "flashlight",
+    "fryingpan",
+    "hammer",
+    "knife",
+    "pincer",
+    "power_drill",
+    "screwdriver",
+    "toothbrush",
+    "trigger_sprayer",
+    "wrench"
+  ],
+  "refs": [
+    {
+      "ref_id": 0,
+      "name": "flashlight__use",
+      "category": "flashlight",
+      "mode": "use",
+      "path": "/home/szc/work/graspcalculator/refs_multi_by_cat/flashlight__use.pt",
+      "ref": "C23001/f744dd2334",
+      "intent": "use",
+      "afford_parts": [
+        "handle"
+      ],
+      "ref_s_ax": 0.46,
+      "ref_ori_lat": 0.684
+    },
+    {
+      "ref_id": 1,
+      "name": "flashlight__handover_head",
+      "category": "flashlight",
+      "mode": "handover_head",
+      "path": "/home/szc/work/graspcalculator/refs_multi_by_cat/flashlight__handover_head.pt",
+      "ref": "C23001/8a3523cb58",
+      "intent": "handover",
+      "afford_parts": [
+        "bulb_and_reflector"
+      ],
+      "near_aff_15mm": 0.228,
+      "cross_score_vs_use": 0.0,
+      "ref_s_ax": 0.216,
+      "ref_ori_lat": 0.52
+    },
+    {
+      "ref_id": 2,
+      "name": "fryingpan__use",
+      "category": "fryingpan",
+      "mode": "use",
+      "path": "/home/szc/work/graspcalculator/refs_multi_by_cat/fryingpan__use.pt",
+      "ref": "C26001/2796f49dc4",
+      "intent": "use",
+      "afford_parts": [
+        "pan_handle"
+      ],
+      "ref_s_ax": 0.427,
+      "ref_ori_lat": 0.694
+    },
+    {
+      "ref_id": 3,
+      "name": "fryingpan__handover_rim",
+      "category": "fryingpan",
+      "mode": "handover_rim",
+      "path": "/home/szc/work/graspcalculator/refs_multi_by_cat/fryingpan__handover_rim.pt",
+      "ref": "C26001/05e5e6e03d",
+      "intent": "handover",
+      "afford_parts": [
+        "pan_body"
+      ],
+      "near_aff_15mm": 0.371,
+      "cross_score_vs_use": 0.0,
+      "ref_s_ax": 0.135,
+      "ref_ori_lat": 0.588
+    },
+    {
+      "ref_id": 4,
+      "name": "hammer__use",
+      "category": "hammer",
+      "mode": "use",
+      "path": "/home/szc/work/graspcalculator/refs_multi_by_cat/hammer__use.pt",
+      "ref": "C22001/dc2a761e0b",
+      "intent": "use",
+      "afford_parts": [
+        "grip"
+      ],
+      "ref_s_ax": 0.298,
+      "ref_ori_lat": 0.813
+    },
+    {
+      "ref_id": 5,
+      "name": "hammer__handover_head",
+      "category": "hammer",
+      "mode": "handover_head",
+      "path": "/home/szc/work/graspcalculator/refs_multi_by_cat/hammer__handover_head.pt",
+      "ref": "C22001/78b5f1c092",
+      "intent": "handover",
+      "afford_parts": [
+        "head"
+      ],
+      "near_aff_15mm": 0.468,
+      "cross_score_vs_use": 0.0,
+      "ref_s_ax": 0.656,
+      "ref_ori_lat": 0.541
+    },
+    {
+      "ref_id": 6,
+      "name": "knife__use",
+      "category": "knife",
+      "mode": "use",
+      "path": "/home/szc/work/graspcalculator/refs_multi_by_cat/knife__use.pt",
+      "ref": "S20022/fe8626ce73",
+      "intent": "use",
+      "afford_parts": [
+        "handle"
+      ],
+      "ref_s_ax": 0.266,
+      "ref_ori_lat": 0.465
+    },
+    {
+      "ref_id": 7,
+      "name": "knife__handover_choke",
+      "category": "knife",
+      "mode": "handover_choke",
+      "path": "/home/szc/work/graspcalculator/refs_multi_by_cat/knife__handover_choke.pt",
+      "ref": "S20005/21bca060e5",
+      "intent": "handover",
+      "afford_parts": [
+        "handle"
+      ],
+      "near_aff_15mm": 0.406,
+      "cross_score_vs_use": 0.2185,
+      "ref_s_ax": 0.586,
+      "ref_ori_lat": 0.738
+    },
+    {
+      "ref_id": 8,
+      "name": "pincer__use",
+      "category": "pincer",
+      "mode": "use",
+      "path": "/home/szc/work/graspcalculator/refs_multi_by_cat/pincer__use.pt",
+      "ref": "O36002/73627d6592",
+      "intent": "use",
+      "afford_parts": [
+        "handle"
+      ],
+      "ref_s_ax": 0.609,
+      "ref_ori_lat": 0.699
+    },
+    {
+      "ref_id": 9,
+      "name": "pincer__handover_jaws",
+      "category": "pincer",
+      "mode": "handover_jaws",
+      "path": "/home/szc/work/graspcalculator/refs_multi_by_cat/pincer__handover_jaws.pt",
+      "ref": "O36002/756ba8551c",
+      "intent": "handover",
+      "afford_parts": [
+        "jaws"
+      ],
+      "near_aff_15mm": 0.253,
+      "cross_score_vs_use": 0.0003,
+      "ref_s_ax": 0.568,
+      "ref_ori_lat": 0.518
+    },
+    {
+      "ref_id": 10,
+      "name": "power_drill__use",
+      "category": "power_drill",
+      "mode": "use",
+      "path": "/home/szc/work/graspcalculator/refs_multi_by_cat/power_drill__use.pt",
+      "ref": "Y27035/c1fe651be4",
+      "intent": "use",
+      "afford_parts": [
+        "drill_grip"
+      ],
+      "ref_s_ax": 0.539,
+      "ref_ori_lat": 0.928
+    },
+    {
+      "ref_id": 11,
+      "name": "power_drill__handover_barrel",
+      "category": "power_drill",
+      "mode": "handover_barrel",
+      "path": "/home/szc/work/graspcalculator/refs_multi_by_cat/power_drill__handover_barrel.pt",
+      "ref": "Y27035/1fd3a7f732",
+      "intent": "handover",
+      "afford_parts": [
+        "drill_motor"
+      ],
+      "near_aff_15mm": 0.397,
+      "cross_score_vs_use": 0.0015,
+      "ref_s_ax": 0.499,
+      "ref_ori_lat": 0.551
+    },
+    {
+      "ref_id": 12,
+      "name": "screwdriver__use",
+      "category": "screwdriver",
+      "mode": "use",
+      "path": "/home/szc/work/graspcalculator/refs_multi_by_cat/screwdriver__use.pt",
+      "ref": "O21001/7c95aabef1",
+      "intent": "use",
+      "afford_parts": [
+        "handle"
+      ],
+      "ref_s_ax": 0.373,
+      "ref_ori_lat": 0.655
+    },
+    {
+      "ref_id": 13,
+      "name": "screwdriver__handover_shaft",
+      "category": "screwdriver",
+      "mode": "handover_shaft",
+      "path": "/home/szc/work/graspcalculator/refs_multi_by_cat/screwdriver__handover_shaft.pt",
+      "ref": "O21001/f91cd4f21b",
+      "intent": "handover",
+      "afford_parts": [
+        "tip"
+      ],
+      "near_aff_15mm": 0.168,
+      "cross_score_vs_use": 0.0,
+      "ref_s_ax": 0.529,
+      "ref_ori_lat": 0.574
+    },
+    {
+      "ref_id": 14,
+      "name": "toothbrush__use",
+      "category": "toothbrush",
+      "mode": "use",
+      "path": "/home/szc/work/graspcalculator/refs_multi_by_cat/toothbrush__use.pt",
+      "ref": "C25001/c1b9a61538",
+      "intent": "use",
+      "afford_parts": [
+        "brush_handle"
+      ],
+      "ref_s_ax": 0.352,
+      "ref_ori_lat": 0.852
+    },
+    {
+      "ref_id": 15,
+      "name": "toothbrush__handover_tail",
+      "category": "toothbrush",
+      "mode": "handover_tail",
+      "path": "/home/szc/work/graspcalculator/refs_multi_by_cat/toothbrush__handover_tail.pt",
+      "ref": "C25001/e26d9575bc",
+      "intent": "handover",
+      "afford_parts": [
+        "brush_handle"
+      ],
+      "near_aff_15mm": 0.279,
+      "cross_score_vs_use": 0.2091,
+      "ref_s_ax": 0.16,
+      "ref_ori_lat": 0.983
+    },
+    {
+      "ref_id": 16,
+      "name": "trigger_sprayer__use",
+      "category": "trigger_sprayer",
+      "mode": "use",
+      "path": "/home/szc/work/graspcalculator/refs_multi_by_cat/trigger_sprayer__use.pt",
+      "ref": "A01006/3192c41acf",
+      "intent": "use",
+      "afford_parts": [
+        "bottle_body"
+      ],
+      "ref_s_ax": 0.834,
+      "ref_ori_lat": 0.824
+    },
+    {
+      "ref_id": 17,
+      "name": "trigger_sprayer__handover_base",
+      "category": "trigger_sprayer",
+      "mode": "handover_base",
+      "path": "/home/szc/work/graspcalculator/refs_multi_by_cat/trigger_sprayer__handover_base.pt",
+      "ref": "A01001/db8c19ff4b",
+      "intent": "handover",
+      "afford_parts": [
+        "bottle_body"
+      ],
+      "near_aff_15mm": 0.413,
+      "cross_score_vs_use": 0.0141,
+      "ref_s_ax": 0.186,
+      "ref_ori_lat": 0.969
+    },
+    {
+      "ref_id": 18,
+      "name": "wrench__use",
+      "category": "wrench",
+      "mode": "use",
+      "path": "/home/szc/work/graspcalculator/refs_multi_by_cat/wrench__use.pt",
+      "ref": "O24001/b69e396d3d",
+      "intent": "use",
+      "afford_parts": [
+        "handle"
+      ],
+      "ref_s_ax": 0.34,
+      "ref_ori_lat": 0.938
+    },
+    {
+      "ref_id": 19,
+      "name": "wrench__handover_head",
+      "category": "wrench",
+      "mode": "handover_head",
+      "path": "/home/szc/work/graspcalculator/refs_multi_by_cat/wrench__handover_head.pt",
+      "ref": "O24001/d2fb6be168",
+      "intent": "handover",
+      "afford_parts": [
+        "head"
+      ],
+      "near_aff_15mm": 0.246,
+      "cross_score_vs_use": 0.0,
+      "ref_s_ax": 0.428,
+      "ref_ori_lat": 0.257
+    }
+  ]
+}

@@ -82,6 +82,7 @@ def _contact_and_axis_batched(
     obj_n: torch.Tensor,
     aff_mask: torch.Tensor,
     chunk: int = 256,
+    a_hat_override: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Fully GPU-batched extraction of [6x2] soft contact matrix, F4p raw, affordance share, and 1D functional axis.
 
@@ -192,6 +193,12 @@ def _contact_and_axis_batched(
     axis_norm = torch.norm(axis_v, dim=-1)
     has_axis = has_axis & (axis_norm > 1e-3)
     a_hat = axis_v / axis_norm.clamp(min=1e-6).unsqueeze(-1)  # (B, 3)
+    if a_hat_override is not None:
+        ov_norm = torch.norm(a_hat_override, dim=-1)
+        valid_ov = ov_norm > 1e-3
+        ov_unit = a_hat_override / ov_norm.clamp(min=1e-6).unsqueeze(-1)
+        a_hat = torch.where(valid_ov.unsqueeze(-1), ov_unit, a_hat)
+        has_axis = has_axis | valid_ov
 
     # Project affordance points onto a_hat to get [p_min, p_max] span
     proj_all = (obj * a_hat.unsqueeze(1)).sum(dim=-1)  # (B, No)
@@ -247,6 +254,7 @@ class InvariantGraspScorer:
         device: str | torch.device = "cuda",
         chunk: int = 256,
         vocab: list[str] | None = None,
+        ref_a_hat: torch.Tensor | None = None,
     ):
         self.device = torch.device(device)
         self.chunk = int(chunk)
@@ -266,9 +274,14 @@ class InvariantGraspScorer:
             obj = (ref_obj.unsqueeze(0) if ref_obj.ndim == 2 else ref_obj).to(self.device)
             obj_n = (ref_obj_n.unsqueeze(0) if ref_obj_n.ndim == 2 else ref_obj_n).to(self.device)
             aff = (ref_aff_mask.unsqueeze(0) if ref_aff_mask.ndim == 1 else ref_aff_mask).to(self.device)
+            ov = None
+            if ref_a_hat is not None:
+                ov = (ref_a_hat.unsqueeze(0) if ref_a_hat.ndim == 1 else ref_a_hat).to(self.device, dtype=torch.float32)
 
             self.ref_pose = _invariant_pose_feat_batched(fingers, wrist, ref_sign)  # (1, 24)
-            fr = _contact_and_axis_batched(pts, pids, fingers, wrist, ref_sign, obj, obj_n, aff, chunk=1)
+            fr = _contact_and_axis_batched(
+                pts, pids, fingers, wrist, ref_sign, obj, obj_n, aff, chunk=1, a_hat_override=ov,
+            )
             self.ref_mat = fr["mat"]  # (1, 6, 2)
             self.ref_aff_share = float(fr["aff_share"].item())
             self.ref_has_axis = bool(fr["has_axis"].item())
@@ -279,10 +292,10 @@ class InvariantGraspScorer:
 
     def ref_feature_vector(self) -> torch.Tensor:
         """Return dimensionless 39-dim morphology-invariant reference vector:
-        ref_pose (24) + ref_mat (6x2=12) + [ref_s_ax, ref_ori_hand, ref_ori_palm] (3).
+        ref_pose (24) + ref_mat (6x2=12) + [ref_s_ax, ref_ori_hand, ref_ori_lat] (3).
         """
         loc = (
-            [self.ref_s_ax, self.ref_ori_hand, self.ref_ori_palm]
+            [self.ref_s_ax, self.ref_ori_hand, self.ref_ori_lat]
             if self.ref_has_axis
             else [0.5, 0.0, 0.0]
         )
@@ -324,6 +337,7 @@ class InvariantGraspScorer:
             ref_aff_mask=aff_mask,
             device=device,
             chunk=chunk,
+            ref_a_hat=r.get("ref_a_hat"),
         )
 
     @torch.no_grad()
@@ -334,6 +348,7 @@ class InvariantGraspScorer:
         obj: torch.Tensor,
         obj_n: torch.Tensor,
         obj_lab: torch.Tensor,
+        a_hat_override: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Same signature as GraspScorer.score(hand, sign, obj, obj_n, obj_lab).
         Note: obj_lab uses 0 = affordance, 1 = other (matching SimToolReal & graspcalc convention).
@@ -344,7 +359,7 @@ class InvariantGraspScorer:
 
         fc = _contact_and_axis_batched(
             hand.points, hand.part_ids, hand.fingers, hand.wrist, sign,
-            obj, obj_n, aff_mask, chunk=self.chunk,
+            obj, obj_n, aff_mask, chunk=self.chunk, a_hat_override=a_hat_override,
         )
 
         # F4p_v2: affordance coverage * opposition * affordance purity
