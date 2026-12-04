@@ -34,6 +34,10 @@ def main() -> None:
         default="/home/szc/work/graspcalculator/refs_by_cat",
     )
     parser.add_argument(
+        "--camp_bank",
+        default="/home/szc/work/graspcalculator/refs_camp_by_cat/camp_expert_bank.pt",
+    )
+    parser.add_argument(
         "--out_dir",
         default="/home/szc/work/graspcalculator/reports/stage3_all30_sim_best_grasps",
     )
@@ -89,15 +93,28 @@ def main() -> None:
         if hasattr(px, attr):
             setattr(px, attr, val)
 
+    raw_ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    ckpt_inner = raw_ckpt[0] if (isinstance(raw_ckpt, dict) and 0 in raw_ckpt) else raw_ckpt
+    is_camp_ckpt = isinstance(ckpt_inner, dict) and "camp_disc_state_dict" in ckpt_inner
+    model_sd = ckpt_inner.get("model", {}) if isinstance(ckpt_inner, dict) else {}
+    has_cond_pn = any("pointnet.cond_net." in k for k in model_sd.keys())
+
     env_cfg.assets.dataset_manifest = args.manifest
     env_cfg.reset.human_like_goals = True
     env_cfg.reset.human_like_scale_range = (1.0, 1.0)
     env_cfg.obs.use_pointcloud_obs = True
     env_cfg.obs.use_grasp_ref_feat = True
-    env_cfg.reward.grasp_score_backend = "invariant_v2"
-    env_cfg.reward.grasp_score_ref_dir = args.ref_dir
-    env_cfg.reward.grasp_score_interval = 50
-    env_cfg.reward.grasp_score_rew_scale = 100.0
+    if is_camp_ckpt:
+        env_cfg.reward.grasp_score_backend = "object_centric_amp"
+        env_cfg.reward.grasp_score_camp_bank = args.camp_bank
+        env_cfg.reward.grasp_score_interval = 4
+        env_cfg.reward.grasp_score_rew_scale = 6.0
+        env_cfg.reward.grasp_score_pre_lift_mult = 0.0
+    else:
+        env_cfg.reward.grasp_score_backend = "invariant_v2"
+        env_cfg.reward.grasp_score_ref_dir = args.ref_dir
+        env_cfg.reward.grasp_score_interval = 50
+        env_cfg.reward.grasp_score_rew_scale = 100.0
     env_cfg.termination.use_grasp_score_curriculum = True
     env_cfg.termination.success_tolerance = 0.04
     env_cfg.termination.target_success_tolerance = 0.04
@@ -144,7 +161,16 @@ def main() -> None:
     env.sim.step()
     camera.update(0.0)
 
-    agent_cfg = load_cfg_from_registry(task, agent_key)
+    if getattr(env, "_camp_runner", None) is not None and is_camp_ckpt:
+        try:
+            env._camp_runner.disc.load_state_dict(ckpt_inner["camp_disc_state_dict"])
+            env._camp_runner.disc.eval()
+        except RuntimeError as e:
+            print(f"[capture] WARNING: camp_disc_state_dict mismatch ({e}); keeping bank's prewarmed disc.")
+    if has_cond_pn:
+        agent_cfg["params"]["network"]["pointnet"]["cond_dim"] = 39
+        if "central_value_config" in agent_cfg["params"]["config"]:
+            agent_cfg["params"]["config"]["central_value_config"]["network"]["pointnet"]["cond_dim"] = 39
     clip_obs = float(agent_cfg["params"]["env"].get("clip_observations", math.inf))
     clip_actions = float(agent_cfg["params"]["env"].get("clip_actions", math.inf))
     wrapped = register_rlgames_env(env, rl_device="cuda:0", clip_obs=clip_obs, clip_actions=clip_actions)

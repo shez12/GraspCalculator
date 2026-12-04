@@ -52,6 +52,7 @@ def main() -> None:
     parser.add_argument("--use_grasp_ref_feat", action="store_true", help="Enable env_cfg.obs.use_grasp_ref_feat")
     parser.add_argument("--grasp_score_ref_dir", default="", help="Override env_cfg.reward.grasp_score_ref_dir")
     parser.add_argument("--grasp_score_backend", default="invariant_v2", help="Override env_cfg.reward.grasp_score_backend")
+    parser.add_argument("--camp_bank", default="", help="Override cAMP expert bank path for camp checkpoints")
     parser.add_argument("--use_grasp_score_curriculum", action="store_true", help="Enable grasp-score-gated success in rollout")
     parser.add_argument("--grasp_score_threshold", type=float, default=0.0, help="Initial grasp score threshold for gated success")
     parser.add_argument("--clean_env", action="store_true", help="Disable obs/state noise, scaling, and post-grasp random forces/torques")
@@ -106,9 +107,19 @@ def main() -> None:
         env_cfg.obs.use_pointcloud_obs = True
     if my_args.use_grasp_ref_feat:
         env_cfg.obs.use_grasp_ref_feat = True
+    raw_ckpt = torch.load(my_args.checkpoint, map_location="cpu", weights_only=False)
+    ckpt_inner = raw_ckpt[0] if (isinstance(raw_ckpt, dict) and 0 in raw_ckpt) else raw_ckpt
+    is_camp_ckpt = isinstance(ckpt_inner, dict) and "camp_disc_state_dict" in ckpt_inner
+    model_sd = ckpt_inner.get("model", {}) if isinstance(ckpt_inner, dict) else {}
+    has_cond_pn = any("pointnet.cond_net." in k for k in model_sd.keys())
+
     if my_args.grasp_score_ref_dir:
         env_cfg.reward.grasp_score_ref_dir = my_args.grasp_score_ref_dir
         env_cfg.reward.grasp_score_backend = my_args.grasp_score_backend
+    elif is_camp_ckpt:
+        env_cfg.reward.grasp_score_backend = "object_centric_amp"
+        env_cfg.reward.grasp_score_camp_bank = getattr(my_args, "camp_bank", "") or "/home/szc/work/graspcalculator/refs_camp_by_cat/camp_expert_bank.pt"
+        env_cfg.reward.grasp_score_pre_lift_mult = 0.0
     if my_args.use_grasp_score_curriculum:
         env_cfg.termination.use_grasp_score_curriculum = True
         env_cfg.termination.success_tolerance = 0.075
@@ -172,8 +183,19 @@ def main() -> None:
     print(f"[diag] camera pos_w actual = {camera.data.pos_w[0].cpu().tolist()}")
     print(f"[diag] camera quat_w actual = {camera.data.quat_w_world[0].cpu().tolist()}")
 
+    if getattr(env, "_camp_runner", None) is not None and is_camp_ckpt:
+        try:
+            env._camp_runner.disc.load_state_dict(ckpt_inner["camp_disc_state_dict"])
+            env._camp_runner.disc.eval()
+        except RuntimeError as e:
+            print(f"[play_video] WARNING: camp_disc_state_dict mismatch ({e}); keeping bank's prewarmed disc.")
+
     # --- Agent cfg + rl_games wrap ---
     agent_cfg = load_cfg_from_registry(my_args.task, my_args.agent)
+    if has_cond_pn:
+        agent_cfg["params"]["network"]["pointnet"]["cond_dim"] = 39
+        if "central_value_config" in agent_cfg["params"]["config"]:
+            agent_cfg["params"]["config"]["central_value_config"]["network"]["pointnet"]["cond_dim"] = 39
     import math
 
     clip_obs = float(agent_cfg["params"]["env"].get("clip_observations", math.inf))

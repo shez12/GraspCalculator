@@ -145,10 +145,16 @@ class ObsCfg:
     )
 
     clamp_abs_observations: float = 10.0
-    # Replace bbox keypoints/object_scales with 128-pt object pointcloud (8 ch/pt: rel_palm+aff+s_ax+goal_disp)
+    # Replace bbox keypoints/object_scales with 128-pt object pointcloud (8 ch/pt: rel_palm+aff+s_ax+goal_disp; 11 ch/pt with normals)
     use_pointcloud_obs: bool = False
-    # Append 39-dim morphology-invariant grasp ref feature (per-env ref index) before pointcloud
+    # Append rotated 3D surface normals to object_pointcloud (8D -> 11D per point, Sim2Real-ready via mesh normals + obj_rot)
+    use_pointcloud_normals: bool = False
+    # Append morphology-invariant grasp ref feature (39D legacy or 61D pure-geometry) right before pointcloud
     use_grasp_ref_feat: bool = False
+    # Upgrade grasp_ref_feat from 39D (with intent_code) to 61D pure-geometry [summary_37d, surf_sig_24d]
+    use_pure_geom_61d_ref: bool = False
+    # Append explicit palm rotation in object canonical frame R_obj^T @ R_palm (9D) before grasp_ref_feat
+    use_palm_rot_in_obj: bool = False
 
 
 # ----------------------------------------------------------------------------
@@ -357,6 +363,7 @@ class RewardCfg:
 
     # Grasp-quality reward (graspcalculator), paid once when the object is first lifted. Off unless ref is set.
     grasp_score_rew_scale: float = 0.0
+    grasp_score_potential_scale: float = 0.0
     grasp_score_ref: str = ""
     grasp_score_ref_dir: str = ""
     grasp_score_afford_part: str = "grip"
@@ -365,8 +372,13 @@ class RewardCfg:
     grasp_score_chunk: int = 16
     grasp_score_backend: str = "analytic"
     grasp_score_transformer_ckpt: str = ""
+    grasp_score_camp_bank: str = ""
+    grasp_score_camp_lr: float = 3e-4
+    grasp_score_camp_gp_weight: float = 5.0
     grasp_score_interval: int = 0
     grasp_score_pre_lift_mult: float = 1.0
+    # Softly scale reach_goal_bonus by `min_mult + (1 - min_mult) * latest_grasp_score` (1.0 = disabled / legacy)
+    grasp_score_bonus_min_mult: float = 1.0
 
 
 # ----------------------------------------------------------------------------
@@ -437,6 +449,15 @@ class ResetCfg:
     human_like_goal_horizon: int = 32
     human_like_yaw_range_deg: float = 15.0
     human_like_scale_range: tuple[float, float] = (0.85, 1.15)
+
+    # Category-agnostic bounded random 6D goal walk (generalizable + reachable + min step >= tolerance)
+    bounded_random_6d_goals: bool = False
+    bounded_random_min_step_m: float = 0.07
+    bounded_random_max_step_m: float = 0.12
+    bounded_random_yaw_range_deg: float = 45.0
+    bounded_random_pitch_roll_range_deg: float = 30.0
+    bounded_random_min_rot_step_deg: float = 8.0
+    bounded_random_max_rot_step_deg: float = 25.0
 
 
 # ----------------------------------------------------------------------------

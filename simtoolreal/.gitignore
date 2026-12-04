@@ -232,3 +232,5 @@ videos/
 outputs/
 evals_isaacsim/
 evals/
+tb_runs/
+logs/

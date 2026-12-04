@@ -11,7 +11,12 @@ import torch
 from isaaclab.utils.math import random_orientation
 
 from .action_utils import sample_log_uniform
-from .goal_sampling import sample_absolute_goal_pose, sample_delta_goal_pose, sample_human_like_trajectories
+from .goal_sampling import (
+    sample_absolute_goal_pose,
+    sample_bounded_random_6d_trajectories,
+    sample_delta_goal_pose,
+    sample_human_like_trajectories,
+)
 from .obs_utils import KEYPOINT_CORNERS, NUM_FINGERTIPS
 from .scene_utils import (
     ARM_JOINT_REGEX,
@@ -96,6 +101,14 @@ def allocate_state_buffers(env) -> None:
     )
     # max lift height above object_init_z reached so far in the current episode (for delta lifting reward)
     env._max_object_lift_z = torch.zeros(
+        env.num_envs, dtype=torch.float32, device=env.device
+    )
+    # best grasp score reached so far in the current episode (for potential-based cAMP shaping)
+    env._max_grasp_score = torch.zeros(
+        env.num_envs, dtype=torch.float32, device=env.device
+    )
+    # most recent grasp score per env (for soft bonus_rew scaling)
+    env._latest_grasp_score = torch.zeros(
         env.num_envs, dtype=torch.float32, device=env.device
     )
     # the maximum distance between the object and the goal since the last goal reset
@@ -249,6 +262,13 @@ def allocate_state_buffers(env) -> None:
         env._human_traj_quat[..., 0] = 1.0
         env._human_traj_step = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
 
+    if getattr(env.cfg.reset, "bounded_random_6d_goals", False):
+        K_b = max(int(env.cfg.termination.max_consecutive_successes), 1)
+        env._bounded_traj_pos = torch.zeros(env.num_envs, K_b, 3, device=env.device)
+        env._bounded_traj_quat = torch.zeros(env.num_envs, K_b, 4, device=env.device)
+        env._bounded_traj_quat[..., 0] = 1.0
+        env._bounded_traj_step = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
+
     # set the reward buffer to 0
     env.reward_buf = torch.zeros(env.num_envs, device=env.device)
 
@@ -397,7 +417,9 @@ def _reset_object_pose(env, env_ids: torch.Tensor) -> None:
         fixed = torch.as_tensor(cfg.fixed_start_pose, device=env.device, dtype=torch.float32)
         pos_local = fixed[:3].unsqueeze(0).expand(n, -1)
         quat = fixed[3:].unsqueeze(0).expand(n, -1)
-    elif getattr(env, "_asset_init_z_offset", None) is not None and getattr(cfg, "human_like_goals", False):
+    elif getattr(env, "_asset_init_z_offset", None) is not None and (
+        getattr(cfg, "human_like_goals", False) or getattr(cfg, "bounded_random_6d_goals", False)
+    ):
         # Rest tool flat on the table (canonical Z is thinnest axis; table top is table_z + 0.15m)
         noise = torch.empty(n, 3, device=env.device).uniform_(-1.0, 1.0)
         asset_idx = env._object_asset_index_per_env[env_ids]
@@ -478,6 +500,35 @@ def _reset_goal_pose(env, env_ids: torch.Tensor, mode: str) -> None:
         step_clamped = env._traj_step[env_ids].clamp(max=K - 1)
         new_pos_local = env._fixed_traj_pos[traj_id, step_clamped]
         new_quat = env._fixed_traj_quat[traj_id, step_clamped]
+        pose = torch.cat([new_pos_local + env_origins, new_quat], dim=-1)
+        env.goal_viz.write_root_pose_to_sim(pose, env_ids=env_ids)
+        return
+
+    if getattr(cfg, "bounded_random_6d_goals", False):
+        K_b = env._bounded_traj_pos.shape[1]
+        if mode == "absolute":
+            t_pos, t_quat = sample_bounded_random_6d_trajectories(
+                n_envs=n,
+                num_steps=K_b,
+                mins=cfg.target_volume_mins,
+                maxs=cfg.target_volume_maxs,
+                min_step_m=float(getattr(cfg, "bounded_random_min_step_m", 0.07)),
+                max_step_m=float(getattr(cfg, "bounded_random_max_step_m", 0.12)),
+                yaw_range_deg=float(getattr(cfg, "bounded_random_yaw_range_deg", 45.0)),
+                pitch_roll_range_deg=float(getattr(cfg, "bounded_random_pitch_roll_range_deg", 30.0)),
+                min_rot_step_deg=float(getattr(cfg, "bounded_random_min_rot_step_deg", 8.0)),
+                max_rot_step_deg=float(getattr(cfg, "bounded_random_max_rot_step_deg", 25.0)),
+                base_yaw_rad=_left_hand_base_yaw_rad(env, env_ids),
+                device=env.device,
+            )
+            env._bounded_traj_pos[env_ids] = t_pos
+            env._bounded_traj_quat[env_ids] = t_quat
+            env._bounded_traj_step[env_ids] = 0
+        else:
+            env._bounded_traj_step[env_ids] = (env._bounded_traj_step[env_ids] + 1).clamp(max=K_b - 1)
+        step_idx = env._bounded_traj_step[env_ids]
+        new_pos_local = env._bounded_traj_pos[env_ids, step_idx]
+        new_quat = env._bounded_traj_quat[env_ids, step_idx]
         pose = torch.cat([new_pos_local + env_origins, new_quat], dim=-1)
         env.goal_viz.write_root_pose_to_sim(pose, env_ids=env_ids)
         return
@@ -573,6 +624,10 @@ def reset_env_state(env, env_ids: torch.Tensor) -> None:
     _clear_goal_trackers(env, env_ids)
     env._lifted_object[env_ids] = False
     env._max_object_lift_z[env_ids] = 0.0
+    if hasattr(env, "_max_grasp_score"):
+        env._max_grasp_score[env_ids] = 0.0
+    if hasattr(env, "_latest_grasp_score"):
+        env._latest_grasp_score[env_ids] = 0.0
     env._successes[env_ids] = 0
 
     env._action_queue[env_ids] = 0.0

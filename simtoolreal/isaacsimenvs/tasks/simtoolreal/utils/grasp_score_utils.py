@@ -14,6 +14,7 @@ from __future__ import annotations
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -87,6 +88,7 @@ def init_grasp_scorer(env) -> None:
     """Called once after allocate_state_buffers. No-op unless ref or ref_dir is set."""
     rew = env.cfg.reward
     env._grasp_scorer = None
+    env._camp_runner = None
     env._grasp_scorers_by_cat = None
     env._grasp_asset_cat_ids = None
     env._grasp_multi_mode = False
@@ -98,7 +100,8 @@ def init_grasp_scorer(env) -> None:
     env._grasp_backend = "analytic"
     env._grasp_terms = {k: torch.zeros(env.num_envs, device=env.device) for k in GRASP_TERMS}
     ref_dir = getattr(rew, "grasp_score_ref_dir", "")
-    if not rew.grasp_score_ref and not ref_dir:
+    camp_bank = getattr(rew, "grasp_score_camp_bank", "")
+    if not rew.grasp_score_ref and not ref_dir and not camp_bank:
         return
     if rew.graspcalc_root not in sys.path:
         sys.path.insert(0, rew.graspcalc_root)
@@ -108,11 +111,57 @@ def init_grasp_scorer(env) -> None:
     repo_root = Path(__file__).resolve().parents[4]
     robot_urdf = Path(env.cfg.assets.robot_urdf)
     robot_urdf = robot_urdf if robot_urdf.is_absolute() else repo_root / robot_urdf
-    env._grasp_hand = URDFHand(sharpa_ha4("left", urdf_path=str(robot_urdf)), device=env.device)
-
     backend = getattr(rew, "grasp_score_backend", "analytic")
     env._grasp_backend = backend
-    if backend == "transformer":
+    pts_per_link = 64 if backend in ("object_centric_amp", "camp") else 128
+    env._grasp_hand = URDFHand(sharpa_ha4("left", urdf_path=str(robot_urdf), points_per_link=pts_per_link), device=env.device)
+
+    if backend in ("object_centric_amp", "camp"):
+        from graspcalc.object_centric_amp import OnlineCAMPRunner
+
+        bank_path = camp_bank or str(Path(ref_dir) / "camp_expert_bank.pt")
+        if not bank_path or not Path(bank_path).is_file():
+            raise FileNotFoundError(f"cAMP backend requires valid grasp_score_camp_bank, got: {bank_path!r}")
+        asset_clouds = getattr(env, "_asset_clouds", None)
+        if asset_clouds is None or "categories" not in asset_clouds:
+            raise ValueError("object_centric_amp backend requires dataset_manifest with per-asset categories")
+
+        runner = OnlineCAMPRunner(
+            bank_path=bank_path,
+            device=env.device,
+            lr=float(getattr(rew, "grasp_score_camp_lr", 3e-4)),
+            w_gp=float(getattr(rew, "grasp_score_camp_gp_weight", 5.0)),
+            chunk=max(int(rew.grasp_score_chunk), 512),
+        )
+        cats_list = list(asset_clouds["categories"])
+        cat_to_ref_ids: dict[int, list[int]] = {cid: [] for cid in range(len(cats_list))}
+        scorers_proxy = {}
+        for entry in runner.modes:
+            if entry["category"] not in cats_list:
+                continue
+            cid = cats_list.index(entry["category"])
+            mid = int(entry["mode_id"])
+            cat_to_ref_ids[cid].append(mid)
+            scorers_proxy[mid] = SimpleNamespace(ref_ori_lat=float(entry.get("ref_ori_lat", 0.0)))
+
+        for cid, cname in enumerate(cats_list):
+            if not cat_to_ref_ids[cid]:
+                raise ValueError(f"No cAMP modes found for category '{cname}' in {bank_path}")
+
+        env._camp_runner = runner
+        env._grasp_scorer = runner
+        env._grasp_multi_mode = len(runner.modes) > len(cats_list)
+        env._grasp_scorers_by_cat = scorers_proxy
+        env._grasp_ref_entries = runner.modes
+        env._grasp_ref_names = [m["name"] for m in runner.modes]
+        env._grasp_cat_to_ref_ids = {
+            cid: torch.tensor(rids, dtype=torch.long, device=env.device)
+            for cid, rids in cat_to_ref_ids.items()
+        }
+        env._grasp_asset_cat_ids = asset_clouds["category_id"].to(env.device, dtype=torch.long)
+        vocab = [rew.grasp_score_afford_part, "other"]
+        afford, other = 0, 1
+    elif backend == "transformer":
         from graspcalc.transformer_scorer import TransformerGraspScorer
 
         ckpt = getattr(rew, "grasp_score_transformer_ckpt", "")
@@ -274,6 +323,7 @@ def init_grasp_scorer(env) -> None:
             env._grasp_ref_local_axis_per_asset = ref_lax_table
             # Refresh invalidated obs caches so PointNet dynamically picks up multi-ref tables
             env._obs_asset_pts = None
+            env._obs_asset_nrm = None
             env._obs_asset_afford = None
             env._obs_asset_s_ax = None
     else:
@@ -288,10 +338,32 @@ def init_grasp_scorer(env) -> None:
         n_assets = len(P)
 
     env._grasp_body_names = list(env.robot.body_names)
+    if getattr(env, "_camp_runner", None) is not None and asset_clouds is not None:
+        m_pts = env._grasp_obj_pts.shape[1]
+        idx128 = torch.linspace(0, m_pts - 1, 128, device=env.device).long()
+        env._camp_pts_128 = env._grasp_obj_pts[:, idx128].contiguous()
+        env._camp_nrm_128 = env._grasp_obj_nrm[:, idx128].contiguous()
+        env._camp_extents = asset_clouds["extents"].to(env.device, dtype=torch.float32).contiguous()
+        if env._grasp_ref_aff_per_asset is not None:
+            env._camp_ref_aff_128 = env._grasp_ref_aff_per_asset[:, :, idx128].contiguous()
+        else:
+            env._camp_ref_aff_128 = env._grasp_obj_aff[:, idx128].unsqueeze(0).contiguous()
 
     # Pre-cache 39-dim morphology-invariant ref feature table (R, 39) & per-env ref index (N,)
     # for goal-conditioned policy/critic observations (supports future multi-ref sampling per object).
-    if env._grasp_scorers_by_cat:
+    if getattr(env, "_camp_runner", None) is not None:
+        env._grasp_ref_feats = env._camp_runner.mode_prototypes.clone()
+        if getattr(env._camp_runner, "mode_ref_61d", None) is not None:
+            env._grasp_ref_feats_61d = env._camp_runner.mode_ref_61d.clone()
+        else:
+            env._grasp_ref_feats_61d = None
+        if env._grasp_multi_mode and env._grasp_cat_to_ref_ids is not None:
+            env._grasp_env_ref_ids = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
+            sample_env_ref_ids(env, torch.arange(env.num_envs, device=env.device, dtype=torch.long))
+            reinit_multi_ref_curriculum(env)
+        else:
+            env._grasp_env_ref_ids = env._grasp_asset_cat_ids[env._object_asset_index_per_env].clone()
+    elif env._grasp_scorers_by_cat:
         num_refs = len(env._grasp_scorers_by_cat)
         feats = []
         for cid in range(num_refs):
@@ -317,11 +389,18 @@ def init_grasp_scorer(env) -> None:
     interval = getattr(rew, "grasp_score_interval", 0)
     trig = f"every {interval} steps" if interval > 0 else "at first lift"
     mode_tag = "refs(multi)" if env._grasp_multi_mode else "cats"
-    ref_desc = f"dir:{ref_dir} ({len(env._grasp_scorers_by_cat)} {mode_tag})" if env._grasp_scorers_by_cat else rew.grasp_score_ref
+    if getattr(env, "_camp_runner", None) is not None:
+        ref_desc = f"camp:{len(env._camp_runner.modes)} {mode_tag}"
+    elif env._grasp_scorers_by_cat:
+        ref_desc = f"dir:{ref_dir} ({len(env._grasp_scorers_by_cat)} {mode_tag})"
+    else:
+        ref_desc = rew.grasp_score_ref
     print(
         f"[grasp_score] backend={backend} ref={ref_desc} "
         f"afford='{rew.grasp_score_afford_part}' trigger=({trig}) "
-        f"assets={n_assets} scale={rew.grasp_score_rew_scale} pre_lift_mult={getattr(rew, 'grasp_score_pre_lift_mult', 1.0)}"
+        f"assets={n_assets} scale={rew.grasp_score_rew_scale} "
+        f"pot_scale={getattr(rew, 'grasp_score_potential_scale', 0.0)} "
+        f"pre_lift_mult={getattr(rew, 'grasp_score_pre_lift_mult', 1.0)}"
     )
 
 
@@ -435,9 +514,45 @@ def _score_single_group(env, scorer, sub_ids: torch.Tensor, ref_id: int | None =
         return scorer.score(hand, env._grasp_hand.palm_normal_sign, obj, obj_n, lab_t)
 
 
-def score_grasps(env, env_ids: torch.Tensor) -> dict[str, torch.Tensor]:
-    """Scores the current hand pose of env_ids against the reference (per-ref / per-category if ref_dir is set)."""
+def _build_hand_state(env, sub_ids: torch.Tensor):
+    B = len(sub_ids)
+    pos = env.robot.data.body_link_pos_w[sub_ids]
+    rot = _quat_to_mat(env.robot.data.body_link_quat_w[sub_ids])
+    link_T = {}
+    for i, name in enumerate(env._grasp_body_names):
+        T = torch.eye(4, device=env.device).repeat(B, 1, 1)
+        T[:, :3, :3], T[:, :3, 3] = rot[:, i], pos[:, i]
+        link_T[name] = T
+    return env._grasp_hand.from_link_poses(link_T)
+
+
+def score_grasps(env, env_ids: torch.Tensor, record_replay: bool = False) -> dict[str, torch.Tensor]:
+    """Scores the current hand pose of env_ids against the reference or online cAMP discriminator."""
     B_all = len(env_ids)
+    if B_all == 0:
+        return {k: torch.zeros(0, device=env.device, dtype=torch.float32) for k in ("total", "f1", "f4p", "f4d", "f_loc")}
+
+    if getattr(env, "_camp_runner", None) is not None:
+        hand = _build_hand_state(env, env_ids)
+        asset = env._object_asset_index_per_env[env_ids]
+        mode_ids = env._grasp_env_ref_ids[env_ids]
+        Ro = _quat_to_mat(env.object.data.root_quat_w[env_ids])
+        po = env.object.data.root_pos_w[env_ids]
+        aff_idx = mode_ids if env._camp_ref_aff_128.shape[0] > 1 else torch.zeros_like(mode_ids)
+        aff_mask = env._camp_ref_aff_128[aff_idx, asset]
+        return env._camp_runner.score_batch(
+            hand=hand,
+            sign=env._grasp_hand.palm_normal_sign,
+            obj_canon_pts=env._camp_pts_128[asset],
+            obj_canon_nrm=env._camp_nrm_128[asset],
+            aff_mask=aff_mask,
+            obj_extents=env._camp_extents[asset],
+            mode_ids=mode_ids,
+            obj_rot_w=Ro,
+            obj_pos_w=po,
+            record_replay=record_replay,
+        )
+
     if getattr(env, "_grasp_scorers_by_cat", None):
         out = {k: torch.zeros(B_all, device=env.device, dtype=torch.float32) for k in ("total", "f1", "f4p", "f4d", "f_loc")}
         cat_ids = env._grasp_env_ref_ids[env_ids]
@@ -465,19 +580,46 @@ def grasp_score_reward(env, score_mask: torch.Tensor) -> torch.Tensor:
     rew = torch.zeros(env.num_envs, device=env.device)
     if env._grasp_scorer is None:
         return rew
+
+    pre_mult = float(getattr(env.cfg.reward, "grasp_score_pre_lift_mult", 1.0))
+    has_lift = hasattr(env, "_lifted_object")
+    if pre_mult <= 0.0 and has_lift:
+        score_mask = score_mask & env._lifted_object
+
     ids = score_mask.nonzero(as_tuple=False).squeeze(-1)
     if len(ids) == 0:
         return rew
-    r = score_grasps(env, ids)
+
+    is_camp = getattr(env, "_camp_runner", None) is not None
+    all_lifted = bool(env._lifted_object[ids].all().item()) if has_lift else False
+    r = score_grasps(env, ids, record_replay=(is_camp and all_lifted))
+    if is_camp and not all_lifted and has_lift:
+        lifted_sub = ids[env._lifted_object[ids]]
+        if lifted_sub.numel() > 0:
+            score_grasps(env, lifted_sub, record_replay=True)
+
     for key, src in (("grasp_score", "total"), ("grasp_f1", "f1"), ("grasp_f4p", "f4p"), ("grasp_f4d", "f4d")):
         env._grasp_terms[key][ids] = r[src]
     env._grasp_terms["grasp_scored"][ids] = 1.0
     env.extras["grasp_score_at_lift"] = float(r["total"].mean())
-    pre_mult = float(getattr(env.cfg.reward, "grasp_score_pre_lift_mult", 1.0))
-    if pre_mult != 1.0 and hasattr(env, "_lifted_object"):
+
+    s_tot = r["total"]
+    if hasattr(env, "_latest_grasp_score"):
+        env._latest_grasp_score[ids] = s_tot
+    if pre_mult != 1.0 and has_lift:
         lifted = env._lifted_object[ids]
-        mult = torch.where(lifted, torch.ones_like(r["total"]), torch.full_like(r["total"], pre_mult))
-        rew[ids] = env.cfg.reward.grasp_score_rew_scale * mult * r["total"]
+        mult = torch.where(lifted, torch.ones_like(s_tot), torch.full_like(s_tot, pre_mult))
+        step_rew = env.cfg.reward.grasp_score_rew_scale * mult * s_tot
     else:
-        rew[ids] = env.cfg.reward.grasp_score_rew_scale * r["total"]
+        lifted = torch.ones_like(s_tot, dtype=torch.bool)
+        step_rew = env.cfg.reward.grasp_score_rew_scale * s_tot
+
+    pot_scale = float(getattr(env.cfg.reward, "grasp_score_potential_scale", 0.0))
+    if pot_scale > 0.0 and hasattr(env, "_max_grasp_score"):
+        prev_best = env._max_grasp_score[ids]
+        delta_s = torch.clamp(s_tot - prev_best, min=0.0) * lifted.float()
+        env._max_grasp_score[ids] = torch.where(lifted, torch.maximum(prev_best, s_tot), prev_best)
+        step_rew = step_rew + pot_scale * delta_s
+
+    rew[ids] = step_rew
     return rew

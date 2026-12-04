@@ -236,8 +236,129 @@ def sample_human_like_trajectories(
     return pos, quat_local
 
 
+def sample_bounded_random_6d_trajectories(
+    n_envs: int,
+    num_steps: int,
+    mins: tuple[float, float, float],
+    maxs: tuple[float, float, float],
+    *,
+    min_step_m: float = 0.07,
+    max_step_m: float = 0.12,
+    yaw_range_deg: float = 45.0,
+    pitch_roll_range_deg: float = 30.0,
+    min_rot_step_deg: float = 8.0,
+    max_rot_step_deg: float = 25.0,
+    base_yaw_rad: torch.Tensor | None = None,
+    device: torch.device | str = "cuda",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Category-agnostic bounded random 6D goal walk for generalizable functional grasping.
+
+    - Step 0: comfortable lifted ready zone right above the table (`x in [-0.10, 0.10]`,
+      `y in [-0.08, 0.08]`, `z in [0.64, 0.76]`) with mild random wrist orientation
+      (combined roll/pitch tilt <= 20 deg, yaw <= 30 deg around `base_yaw_rad`).
+    - Steps 1..K-1: smooth random 3D translation in `[min_step_m, max_step_m]` (guaranteed
+      strictly outside the 4-6 cm success tolerance ball so standing still never farms goals,
+      with bounded vertical jump) + smooth random Euler rotation delta in
+      `[min_rot_step_deg, max_rot_step_deg]` clamped inside the ergonomic circular tilt cone
+      (`hypot(roll, pitch) <= pitch_roll_range_deg`) and yaw envelope.
+
+    Returns:
+        pos:  (N, K, 3) env-local positions.
+        quat: (N, K, 4) wxyz unit quaternions.
+    """
+    dev = torch.device(device)
+    n = int(n_envs)
+    k = max(1, int(num_steps))
+
+    ws_lo = torch.as_tensor(mins, device=dev, dtype=torch.float32)
+    ws_hi = torch.as_tensor(maxs, device=dev, dtype=torch.float32)
+    # Keep random goals comfortably inside reachable workspace away from arm singularities
+    comfort_lo = torch.maximum(ws_lo, torch.tensor([-0.18, -0.12, 0.62], device=dev))
+    comfort_hi = torch.minimum(ws_hi, torch.tensor([0.18, 0.12, 0.82], device=dev))
+    center = 0.5 * (comfort_lo + comfort_hi)
+
+    # Step 0 sits near the natural lift zone above the table for reliable initial contact
+    step0_lo = torch.maximum(comfort_lo, torch.tensor([-0.10, -0.08, 0.64], device=dev))
+    step0_hi = torch.minimum(comfort_hi, torch.tensor([0.10, 0.08, 0.76], device=dev))
+
+    yaw_lim = float(yaw_range_deg) * (math.pi / 180.0)
+    pr_lim = float(pitch_roll_range_deg) * (math.pi / 180.0)
+    step0_yaw_lim = min(yaw_lim, 30.0 * (math.pi / 180.0))
+    step0_pr_lim = min(pr_lim, 20.0 * (math.pi / 180.0))
+    rot_lo = float(min_rot_step_deg) * (math.pi / 180.0)
+    rot_hi = max(rot_lo, float(max_rot_step_deg) * (math.pi / 180.0))
+
+    if base_yaw_rad is None:
+        base_yaw = torch.zeros(n, device=dev, dtype=torch.float32)
+    else:
+        base_yaw = base_yaw_rad.to(device=dev, dtype=torch.float32)
+
+    pos_all = torch.zeros(n, k, 3, device=dev, dtype=torch.float32)
+    rpy_all = torch.zeros(n, k, 3, device=dev, dtype=torch.float32)  # [roll, pitch, yaw_rel]
+
+    # Step 0: comfortable lifted ready zone + circular roll/pitch cone
+    pos_all[:, 0] = step0_lo + (step0_hi - step0_lo) * torch.rand(n, 3, device=dev)
+    ang0 = torch.empty(n, device=dev).uniform_(0.0, 2.0 * math.pi)
+    rad0 = step0_pr_lim * torch.sqrt(torch.rand(n, device=dev))
+    rpy_all[:, 0, 0] = rad0 * torch.cos(ang0)
+    rpy_all[:, 0, 1] = rad0 * torch.sin(ang0)
+    rpy_all[:, 0, 2] = torch.empty(n, device=dev).uniform_(-step0_yaw_lim, step0_yaw_lim)
+
+    for t in range(1, k):
+        prev_p = pos_all[:, t - 1]
+        # Slightly damp vertical component so consecutive targets do not plunge abruptly in Z
+        raw_dir = torch.randn(n, 3, device=dev)
+        raw_dir[:, 2] *= 0.65
+        dir3 = torch.nn.functional.normalize(raw_dir, dim=-1)
+        dist = torch.empty(n, 1, device=dev).uniform_(min_step_m, max_step_m)
+        cand = torch.clamp(prev_p + dir3 * dist, comfort_lo, comfort_hi)
+
+        # If clamping near a wall shrank the step below min_step_m, step inward toward center
+        short = (cand - prev_p).norm(dim=-1) < min_step_m
+        if short.any():
+            to_ctr = center.unsqueeze(0) - prev_p[short]
+            to_ctr_norm = to_ctr.norm(dim=-1, keepdim=True).clamp(min=1e-4)
+            inward = torch.nn.functional.normalize(
+                to_ctr / to_ctr_norm + torch.randn_like(to_ctr) * 0.15,
+                dim=-1,
+            )
+            step_in = torch.empty(int(short.sum()), 1, device=dev).uniform_(min_step_m, max_step_m)
+            cand[short] = torch.clamp(prev_p[short] + inward * step_in, comfort_lo, comfort_hi)
+            # Final fallback: pure direction toward center guarantees >= min_step_m inside box
+            still_short = (cand[short] - prev_p[short]).norm(dim=-1) < min_step_m
+            if still_short.any():
+                s_idx = short.nonzero(as_tuple=False).squeeze(-1)[still_short]
+                pure_in = torch.nn.functional.normalize(center.unsqueeze(0) - prev_p[s_idx], dim=-1)
+                cand[s_idx] = torch.clamp(prev_p[s_idx] + pure_in * min_step_m, comfort_lo, comfort_hi)
+        # Bound vertical jump per step to <= 0.08 m while preserving >= min_step_m in XY if needed
+        dz_step = (cand[:, 2] - prev_p[:, 2]).clamp(-0.08, 0.08)
+        cand[:, 2] = (prev_p[:, 2] + dz_step).clamp(comfort_lo[2], comfort_hi[2])
+        pos_all[:, t] = cand
+
+        # Smooth random Euler delta, clamped to circular roll/pitch cone + yaw envelope
+        prev_rpy = rpy_all[:, t - 1]
+        rdir = torch.nn.functional.normalize(torch.randn(n, 3, device=dev), dim=-1)
+        rmag = torch.empty(n, 1, device=dev).uniform_(rot_lo, rot_hi)
+        next_rpy = prev_rpy + rdir * rmag
+        pr_norm = torch.hypot(next_rpy[:, 0], next_rpy[:, 1]).clamp(min=1e-6)
+        pr_scale = torch.clamp(pr_lim / pr_norm, max=1.0)
+        next_rpy[:, 0] = next_rpy[:, 0] * pr_scale
+        next_rpy[:, 1] = next_rpy[:, 1] * pr_scale
+        next_rpy[:, 2] = next_rpy[:, 2].clamp(-yaw_lim, yaw_lim)
+        rpy_all[:, t] = next_rpy
+
+    quat_all = _euler_xyz_to_quat_wxyz(
+        rpy_all[:, :, 0],
+        rpy_all[:, :, 1],
+        rpy_all[:, :, 2] + base_yaw.unsqueeze(1),
+    )
+    quat_all = torch.nn.functional.normalize(quat_all, dim=-1)
+    return pos_all, quat_all
+
+
 __all__ = [
     "sample_absolute_goal_pose",
     "sample_delta_goal_pose",
     "sample_human_like_trajectories",
+    "sample_bounded_random_6d_trajectories",
 ]

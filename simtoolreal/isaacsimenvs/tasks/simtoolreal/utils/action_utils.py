@@ -33,18 +33,24 @@ def apply_action_pipeline(env, actions: torch.Tensor) -> None:
     # Canonical policy order -> Lab parser order.
     actions = actions[:, env._perm_canon_to_lab]
 
-    # Action delay.
+    # Action delay (per-episode constant delay sampled on episode start; avoids per-step temporal jitter).
     if dr.use_action_delay and dr.action_delay_max > 0:
         episode_start = (env.episode_length_buf == 0) & (env._successes == 0)
+        delay_buf = getattr(env, "_action_delay_idx", None)
+        if delay_buf is None or delay_buf.shape[0] != env.num_envs:
+            delay_buf = torch.randint(
+                0, env._action_queue.shape[1], (env.num_envs,), device=env.device
+            )
+            env._action_delay_idx = delay_buf
         if episode_start.any():
             env._action_queue[episode_start] = actions[episode_start].unsqueeze(1)
+            env._action_delay_idx[episode_start] = torch.randint(
+                0, env._action_queue.shape[1], (int(episode_start.sum().item()),), device=env.device
+            )
         env._action_queue = torch.roll(env._action_queue, shifts=1, dims=1)
         env._action_queue[:, 0, :] = actions
-        delay_idx = torch.randint(
-            0, env._action_queue.shape[1], (env.num_envs,), device=env.device
-        )
         actions = env._action_queue[
-            torch.arange(env.num_envs, device=env.device), delay_idx
+            torch.arange(env.num_envs, device=env.device), env._action_delay_idx
         ]
 
     # Arm: velocity-delta accumulator.

@@ -190,6 +190,17 @@ def main() -> None:
         )
 
         observers = [EnvStatsAlgoObserver()]
+        camp_updates = int(agent_cfg["params"]["config"].get("camp_disc_updates", 0))
+        if getattr(env.unwrapped, "_camp_runner", None) is not None and camp_updates > 0:
+            from isaacsimenvs.utils.camp_observer import CAMPAlgoObserver
+
+            camp_bsz = int(agent_cfg["params"]["config"].get("camp_disc_batch_size", 512))
+            observers.append(CAMPAlgoObserver(env, n_updates=camp_updates, batch_size=camp_bsz))
+            print(
+                f"[camp] Enabled online cAMP discriminator training "
+                f"(updates/epoch={camp_updates}, batch_size={camp_bsz}).",
+                flush=True,
+            )
         if args_cli.wandb_activate:
             from isaacsimenvs.utils.wandb_utils import WandbAlgoObserver
 
