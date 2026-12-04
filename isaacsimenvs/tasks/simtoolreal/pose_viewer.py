@@ -286,7 +286,7 @@ class SimToolRealPoseViewerWrapper(gym.Wrapper):
         output_dir: str | Path,
         capture_len: int,
         capture_interval: int,
-        env_id: int = 0,
+        env_id: int = -1,
         wandb_key: str = "interactive_viewer",
         github_raw_base: str | None = None,
         url_check: str = "skip",
@@ -298,26 +298,43 @@ class SimToolRealPoseViewerWrapper(gym.Wrapper):
             raise ValueError(f"capture_viewer_url_check must be skip/warn/error, got {url_check}")
 
         inner = self.env.unwrapped
-        if env_id < 0 or env_id >= inner.num_envs:
-            raise ValueError(f"capture_viewer_env_id={env_id} out of range for num_envs={inner.num_envs}")
+        if env_id < -1 or env_id >= inner.num_envs:
+            raise ValueError(
+                f"capture_viewer_env_id={env_id} out of range (expected -1 for random or 0..{inner.num_envs - 1})"
+            )
 
         self.output_dir = Path(output_dir)
         self.capture_len = int(capture_len)
         self.capture_interval = int(capture_interval)
-        self.env_id = int(env_id)
+        self._fixed_env_id = int(env_id)
+        self._random_env = self._fixed_env_id < 0
+        self._rng = np.random.default_rng()
+        self._asset_to_env_ids: dict[int, np.ndarray] | None = None
+        if self._random_env:
+            asset_indices = getattr(inner, "_object_asset_index_per_env", None)
+            if asset_indices is not None:
+                a_np = _to_numpy(asset_indices).astype(np.int64)
+                mapping: dict[int, np.ndarray] = {}
+                for aid in np.unique(a_np):
+                    mapping[int(aid)] = np.flatnonzero(a_np == aid)
+                if mapping:
+                    self._asset_to_env_ids = mapping
+
+        self.env_id = 0
         self.wandb_key = wandb_key
         self.github_raw_base = github_raw_base
         self.url_check = url_check
-        self._object_urdf_text, self._object_urdf_path = object_urdf_for_env(
-            inner, self.env_id
-        )
-        self._table_urdf_text, self._table_urdf_path = table_urdf_for_env(
-            inner, self.env_id
-        )
-        self._hole_urdf_text, self._hole_urdf_path = hole_urdf_for_env(inner, self.env_id)
+        self._object_urdf_text = ""
+        self._object_urdf_path: Path | None = None
+        self._table_urdf_text = ""
+        self._table_urdf_path: Path | None = None
+        self._hole_urdf_text: str | None = None
+        self._hole_urdf_path: Path | None = None
+        self._capture_tag = ""
 
         self._step = 0
         self._capture_index = 0
+        self._select_capture_env()
         self._frames: list[dict[str, Any]] | None = []
         # Per-capture buffers of (C, H, W) student-camera frames (numpy, [0, 1] floats).
         # _depth_frames is the policy's actual input (noise-on path).
@@ -328,18 +345,58 @@ class SimToolRealPoseViewerWrapper(gym.Wrapper):
         self._depth_frames_clean: list = []
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        mode_str = "random_object" if self._random_env else f"fixed({self._fixed_env_id})"
         print(
             "[pose_viewer] enabled: "
-            f"env_id={self.env_id} len={self.capture_len} interval={self.capture_interval} "
+            f"env_mode={mode_str} initial_env_id={self.env_id} tag={self._capture_tag or 'n/a'} "
+            f"len={self.capture_len} interval={self.capture_interval} "
             f"output_dir={self.output_dir}",
             flush=True,
         )
+
+    def _select_capture_env(self) -> None:
+        """Select the env (randomizing uniformly across object assets when env_id == -1) and load its URDFs."""
+        inner = self.env.unwrapped
+        if self._random_env:
+            if self._asset_to_env_ids:
+                asset_ids = list(self._asset_to_env_ids.keys())
+                chosen_asset = asset_ids[int(self._rng.integers(0, len(asset_ids)))]
+                env_pool = self._asset_to_env_ids[chosen_asset]
+                self.env_id = int(env_pool[int(self._rng.integers(0, len(env_pool)))])
+            else:
+                self.env_id = int(self._rng.integers(0, inner.num_envs))
+        else:
+            self.env_id = self._fixed_env_id
+
+        self._object_urdf_text, self._object_urdf_path = object_urdf_for_env(inner, self.env_id)
+        self._table_urdf_text, self._table_urdf_path = table_urdf_for_env(inner, self.env_id)
+        self._hole_urdf_text, self._hole_urdf_path = hole_urdf_for_env(inner, self.env_id)
+
+        # Build concise filename tag: <obj_label> (and mode suffix when multi-ref is active)
+        tag_parts: list[str] = []
+        if self._object_urdf_path is not None:
+            p = self._object_urdf_path
+            if p.stem == "object" and len(p.parents) >= 2:
+                tag_parts.append(f"{p.parent.parent.name}_{p.parent.name}")
+            else:
+                tag_parts.append(p.stem)
+        ref_names = getattr(inner, "_grasp_ref_names", None)
+        ref_ids = getattr(inner, "_grasp_env_ref_ids", None)
+        if ref_names and ref_ids is not None and self.env_id < len(ref_ids):
+            rid = int(ref_ids[self.env_id].detach().cpu().item())
+            if 0 <= rid < len(ref_names):
+                rname = str(ref_names[rid])
+                mode_part = rname.split("__", 1)[1] if "__" in rname else rname
+                tag_parts.append(mode_part)
+        raw_tag = "__".join(tag_parts)
+        self._capture_tag = "".join(c if (c.isalnum() or c in "_-") else "_" for c in raw_tag)
 
     def step(self, action):
         result = self.env.step(action)
         self._step += 1
 
         if self._frames is None and self.capture_interval > 0 and self._step % self.capture_interval == 0:
+            self._select_capture_env()
             self._frames = []
             self._depth_frames = []
             self._depth_frames_clean = []
@@ -411,7 +468,8 @@ class SimToolRealPoseViewerWrapper(gym.Wrapper):
             return
 
         suffix = "partial" if partial else f"step_{self._step:09d}"
-        html_path = self.output_dir / f"pose_viewer_{suffix}_{self._capture_index:04d}.html"
+        tag_part = f"_{self._capture_tag}" if self._capture_tag else ""
+        html_path = self.output_dir / f"pose_viewer_{suffix}_{self._capture_index:04d}{tag_part}.html"
         html_text = build_pose_viewer_html(
             frames=frames,
             object_urdf_text=self._object_urdf_text,
@@ -424,7 +482,10 @@ class SimToolRealPoseViewerWrapper(gym.Wrapper):
             url_check=self.url_check,
         )
         html_path.write_text(html_text, encoding="utf-8")
-        print(f"[pose_viewer] wrote {len(frames)} frames to {html_path}", flush=True)
+        print(
+            f"[pose_viewer] wrote {len(frames)} frames (env_id={self.env_id}, tag={self._capture_tag or 'n/a'}) to {html_path}",
+            flush=True,
+        )
         self._log_wandb(html_text)
 
         self._capture_index += 1
