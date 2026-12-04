@@ -1,0 +1,300 @@
+{
+  "schema": "object_centric_camp_univ_v2",
+  "bank_path": "/home/szc/work/graspcalculator/refs_camp_by_cat/camp_expert_bank_univ.pt",
+  "num_categories": 10,
+  "num_modes": 20,
+  "categories": [
+    "flashlight",
+    "fryingpan",
+    "hammer",
+    "knife",
+    "pincer",
+    "power_drill",
+    "screwdriver",
+    "toothbrush",
+    "trigger_sprayer",
+    "wrench"
+  ],
+  "modes": [
+    {
+      "mode_id": 0,
+      "name": "flashlight__use",
+      "category": "flashlight",
+      "mode": "use",
+      "afford_parts": [
+        "handle"
+      ],
+      "ref": "C23001/f744dd2334",
+      "n_raw_experts": 72,
+      "n_univ_negs": 160,
+      "ref_ori_lat": 0.269,
+      "anchor_x": -0.129
+    },
+    {
+      "mode_id": 1,
+      "name": "flashlight__handover_head",
+      "category": "flashlight",
+      "mode": "handover_head",
+      "afford_parts": [
+        "bulb_and_reflector"
+      ],
+      "ref": "C23001/8a3523cb58",
+      "n_raw_experts": 51,
+      "n_univ_negs": 160,
+      "ref_ori_lat": 0.098,
+      "anchor_x": 0.213
+    },
+    {
+      "mode_id": 2,
+      "name": "fryingpan__use",
+      "category": "fryingpan",
+      "mode": "use",
+      "afford_parts": [
+        "pan_handle"
+      ],
+      "ref": "C26001/2796f49dc4",
+      "n_raw_experts": 15,
+      "n_univ_negs": 160,
+      "ref_ori_lat": 0.005,
+      "anchor_x": -0.158
+    },
+    {
+      "mode_id": 3,
+      "name": "fryingpan__handover_rim",
+      "category": "fryingpan",
+      "mode": "handover_rim",
+      "afford_parts": [
+        "pan_body"
+      ],
+      "ref": "C26001/05e5e6e03d",
+      "n_raw_experts": 13,
+      "n_univ_negs": 160,
+      "ref_ori_lat": 0.304,
+      "anchor_x": 0.527
+    },
+    {
+      "mode_id": 4,
+      "name": "hammer__use",
+      "category": "hammer",
+      "mode": "use",
+      "afford_parts": [
+        "grip"
+      ],
+      "ref": "C22001/dc2a761e0b",
+      "n_raw_experts": 22,
+      "n_univ_negs": 160,
+      "ref_ori_lat": 0.45,
+      "anchor_x": -0.237
+    },
+    {
+      "mode_id": 5,
+      "name": "hammer__handover_head",
+      "category": "hammer",
+      "mode": "handover_head",
+      "afford_parts": [
+        "head"
+      ],
+      "ref": "C22001/78b5f1c092",
+      "n_raw_experts": 14,
+      "n_univ_negs": 160,
+      "ref_ori_lat": 0.122,
+      "anchor_x": -0.028
+    },
+    {
+      "mode_id": 6,
+      "name": "knife__use",
+      "category": "knife",
+      "mode": "use",
+      "afford_parts": [
+        "handle"
+      ],
+      "ref": "S20022/fe8626ce73",
+      "n_raw_experts": 45,
+      "n_univ_negs": 160,
+      "ref_ori_lat": 0.257,
+      "anchor_x": -0.182
+    },
+    {
+      "mode_id": 7,
+      "name": "knife__handover_choke",
+      "category": "knife",
+      "mode": "handover_choke",
+      "afford_parts": [
+        "handle"
+      ],
+      "ref": "S20005/21bca060e5",
+      "n_raw_experts": 3,
+      "n_univ_negs": 107,
+      "ref_ori_lat": 0.233,
+      "anchor_x": 0.211
+    },
+    {
+      "mode_id": 8,
+      "name": "pincer__use",
+      "category": "pincer",
+      "mode": "use",
+      "afford_parts": [
+        "handle"
+      ],
+      "ref": "O36002/73627d6592",
+      "n_raw_experts": 4,
+      "n_univ_negs": 94,
+      "ref_ori_lat": 0.422,
+      "anchor_x": 0.039
+    },
+    {
+      "mode_id": 9,
+      "name": "pincer__handover_jaws",
+      "category": "pincer",
+      "mode": "handover_jaws",
+      "afford_parts": [
+        "jaws"
+      ],
+      "ref": "O36002/756ba8551c",
+      "n_raw_experts": 5,
+      "n_univ_negs": 104,
+      "ref_ori_lat": 0.044,
+      "anchor_x": -0.324
+    },
+    {
+      "mode_id": 10,
+      "name": "power_drill__use",
+      "category": "power_drill",
+      "mode": "use",
+      "afford_parts": [
+        "drill_grip"
+      ],
+      "ref": "Y27035/c1fe651be4",
+      "n_raw_experts": 9,
+      "n_univ_negs": 160,
+      "ref_ori_lat": -0.096,
+      "anchor_x": -0.125
+    },
+    {
+      "mode_id": 11,
+      "name": "power_drill__handover_barrel",
+      "category": "power_drill",
+      "mode": "handover_barrel",
+      "afford_parts": [
+        "drill_motor"
+      ],
+      "ref": "Y27035/1fd3a7f732",
+      "n_raw_experts": 19,
+      "n_univ_negs": 160,
+      "ref_ori_lat": -0.23,
+      "anchor_x": 0.096
+    },
+    {
+      "mode_id": 12,
+      "name": "screwdriver__use",
+      "category": "screwdriver",
+      "mode": "use",
+      "afford_parts": [
+        "handle"
+      ],
+      "ref": "O21001/7c95aabef1",
+      "n_raw_experts": 54,
+      "n_univ_negs": 160,
+      "ref_ori_lat": 0.301,
+      "anchor_x": -0.207
+    },
+    {
+      "mode_id": 13,
+      "name": "screwdriver__handover_shaft",
+      "category": "screwdriver",
+      "mode": "handover_shaft",
+      "afford_parts": [
+        "tip"
+      ],
+      "ref": "O21001/f91cd4f21b",
+      "n_raw_experts": 39,
+      "n_univ_negs": 160,
+      "ref_ori_lat": 0.121,
+      "anchor_x": 0.039
+    },
+    {
+      "mode_id": 14,
+      "name": "toothbrush__use",
+      "category": "toothbrush",
+      "mode": "use",
+      "afford_parts": [
+        "brush_handle"
+      ],
+      "ref": "C25001/c1b9a61538",
+      "n_raw_experts": 25,
+      "n_univ_negs": 160,
+      "ref_ori_lat": 0.281,
+      "anchor_x": -0.327
+    },
+    {
+      "mode_id": 15,
+      "name": "toothbrush__handover_tail",
+      "category": "toothbrush",
+      "mode": "handover_tail",
+      "afford_parts": [
+        "brush_handle"
+      ],
+      "ref": "C25001/e26d9575bc",
+      "n_raw_experts": 8,
+      "n_univ_negs": 160,
+      "ref_ori_lat": 0.757,
+      "anchor_x": -0.585
+    },
+    {
+      "mode_id": 16,
+      "name": "trigger_sprayer__use",
+      "category": "trigger_sprayer",
+      "mode": "use",
+      "afford_parts": [
+        "bottle_body"
+      ],
+      "ref": "A01006/3192c41acf",
+      "n_raw_experts": 89,
+      "n_univ_negs": 160,
+      "ref_ori_lat": 0.667,
+      "anchor_x": -0.681
+    },
+    {
+      "mode_id": 17,
+      "name": "trigger_sprayer__handover_base",
+      "category": "trigger_sprayer",
+      "mode": "handover_base",
+      "afford_parts": [
+        "bottle_body"
+      ],
+      "ref": "A01001/db8c19ff4b",
+      "n_raw_experts": 47,
+      "n_univ_negs": 160,
+      "ref_ori_lat": 0.402,
+      "anchor_x": 0.336
+    },
+    {
+      "mode_id": 18,
+      "name": "wrench__use",
+      "category": "wrench",
+      "mode": "use",
+      "afford_parts": [
+        "handle"
+      ],
+      "ref": "O24001/b69e396d3d",
+      "n_raw_experts": 1,
+      "n_univ_negs": 22,
+      "ref_ori_lat": 0.813,
+      "anchor_x": -0.168
+    },
+    {
+      "mode_id": 19,
+      "name": "wrench__handover_head",
+      "category": "wrench",
+      "mode": "handover_head",
+      "afford_parts": [
+        "head"
+      ],
+      "ref": "O24001/d2fb6be168",
+      "n_raw_experts": 1,
+      "n_univ_negs": 21,
+      "ref_ori_lat": 0.071,
+      "anchor_x": 0.209
+    }
+  ]
+}

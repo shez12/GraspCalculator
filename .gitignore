@@ -8,3 +8,5 @@ assets/
 refs/
 reports/
 checkpoints/
+refs_camp_by_cat/*.pt
+*.bak*
