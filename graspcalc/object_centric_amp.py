@@ -342,10 +342,16 @@ class ObjectCentricCAMPDiscriminator(nn.Module):
         num_modes: int = 0,
         use_surface_sig: bool = False,
         pure_geom_61d: bool = False,
+        energy_mode: bool = False,
+        energy_prior_weight: float = 0.0,
+        energy_prior_eps: float = 0.02,
     ):
         super().__init__()
         self.point_dim = int(point_dim)
         self.pure_geom_61d = bool(pure_geom_61d)
+        self.energy_mode = bool(energy_mode)
+        self.energy_prior_weight = float(energy_prior_weight)
+        self.energy_prior_eps = float(energy_prior_eps)
         self.use_surface_sig = bool(use_surface_sig) and not self.pure_geom_61d
         eff_cond_dim = REF_GEOM_DIM if self.pure_geom_61d else int(cond_dim)
 
@@ -414,7 +420,52 @@ class ObjectCentricCAMPDiscriminator(nn.Module):
                 parts.extend([cand_surf, ref_surf, (cand_surf - ref_surf).abs(), cand_surf * ref_surf])
 
         glob = torch.cat(parts, dim=-1)
-        return self.head(glob).squeeze(-1)
+        out = self.head(glob).squeeze(-1)
+        if self.energy_mode:
+            e_res = F.softplus(out)
+            if self.energy_prior_weight > 0.0 and self.pure_geom_61d:
+                d_m = paired_grasp_manifold_distance(
+                    cand_37, cand_surf, mode_cond[:, :GEOM_SUM_DIM], mode_cond[:, GEOM_SUM_DIM:]
+                )
+                eps = self.energy_prior_eps
+                e_prior = self.energy_prior_weight * (torch.sqrt(d_m.pow(2) + eps * eps) - eps)
+                return e_res + e_prior
+            return e_res
+        return out
+
+    def forward_energy_components(
+        self,
+        point_field: torch.Tensor,
+        cand_summary: torch.Tensor,
+        mode_cond: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return (e_total, e_res, e_prior) for training calibrated residual energy models."""
+        c_emb = self.cond_mlp(mode_cond)
+        target_aff_c = mode_cond[:, 34:37].unsqueeze(1)
+        rel_aff = point_field[:, :, :3] - target_aff_c
+        x = torch.cat([point_field, rel_aff], dim=-1)
+
+        h = self.pt_layer1(x, c_emb)
+        h = self.pt_layer2(h, c_emb)
+        h_max = h.max(dim=1).values
+        h_mean = h.mean(dim=1)
+
+        cand_37 = cand_summary[:, :GEOM_SUM_DIM]
+        cand_surf = extract_surface_normal_signature(point_field)
+        cand_vec = torch.cat([cand_37, cand_surf], dim=-1)
+        diff = (cand_vec - mode_cond).abs()
+        prod = cand_vec * mode_cond
+        glob = torch.cat([h_max, h_mean, cand_vec, mode_cond, diff, prod], dim=-1)
+        e_res = F.softplus(self.head(glob).squeeze(-1))
+        if self.energy_prior_weight > 0.0 and self.pure_geom_61d:
+            d_m = paired_grasp_manifold_distance(
+                cand_37, cand_surf, mode_cond[:, :GEOM_SUM_DIM], mode_cond[:, GEOM_SUM_DIM:]
+            )
+            eps = self.energy_prior_eps
+            e_prior = self.energy_prior_weight * (torch.sqrt(d_m.pow(2) + eps * eps) - eps)
+        else:
+            e_prior = torch.zeros_like(e_res)
+        return e_res + e_prior, e_res, e_prior
 
     @torch.no_grad()
     def predict_amp_score(
@@ -423,9 +474,32 @@ class ObjectCentricCAMPDiscriminator(nn.Module):
         cand_summary: torch.Tensor,
         mode_cond: torch.Tensor,
     ) -> torch.Tensor:
-        logit = self.forward(point_field, cand_summary, mode_cond)
-        # Smooth, dead-zone-free mapping: logit=+1 -> 0.924, 0 -> 0.500, -1 -> 0.076, -2 -> 0.007.
-        return torch.sigmoid(2.5 * logit)
+        out = self.forward(point_field, cand_summary, mode_cond)
+        if self.energy_mode:
+            # Non-negative scalar energy E >= 0 -> smooth score S = exp(-E) in (0, 1]
+            return torch.exp(-out.clamp(min=0.0, max=20.0))
+        # Legacy LSGAN smooth, dead-zone-free mapping: logit=+1 -> 0.924, 0 -> 0.500, -1 -> 0.076.
+        return torch.sigmoid(2.5 * out)
+
+    @torch.no_grad()
+    def predict_multimodal_score(
+        self,
+        point_field: torch.Tensor,
+        cand_summary: torch.Tensor,
+        multi_ref_cond: torch.Tensor,  # (B, K, 61)
+        tau: float = 0.15,
+    ) -> torch.Tensor:
+        """Evaluate multimodal Soft-Min free energy over K distinct reference grasps per candidate."""
+        B, K, D = multi_ref_cond.shape
+        pf_rep = point_field.unsqueeze(1).expand(B, K, -1, -1).reshape(B * K, *point_field.shape[1:])
+        cs_rep = cand_summary.unsqueeze(1).expand(B, K, -1).reshape(B * K, cand_summary.shape[-1])
+        rc_rep = multi_ref_cond.reshape(B * K, D)
+        out = self.forward(pf_rep, cs_rep, rc_rep).view(B, K)
+        if self.energy_mode:
+            e_softmin = -float(tau) * torch.logsumexp(-out / float(tau), dim=-1)
+            return torch.exp(-e_softmin.clamp(min=0.0, max=20.0))
+        scores = torch.sigmoid(2.5 * out)
+        return scores.max(dim=-1).values
 
 
 def _orthonormalize_palm_flat(r_flat: torch.Tensor) -> torch.Tensor:
@@ -443,6 +517,57 @@ def _orthonormalize_palm_flat(r_flat: torch.Tensor) -> torch.Tensor:
     fallback = -torch.cross(u_lat, h_dir, dim=-1)
     n_palm = F.normalize(torch.where(n_norm > 1e-4, n_raw, fallback), dim=-1)
     return torch.stack([h_dir, u_lat, n_palm], dim=1).reshape(-1, 9)
+
+
+def sample_random_so3(batch_size: int, device: torch.device) -> torch.Tensor:
+    """Sample Haar-uniform random 3D rotation matrices R in SO(3) of shape (B, 3, 3)."""
+    q = F.normalize(torch.randn(batch_size, 4, device=device, dtype=torch.float32), dim=-1)
+    w, x, y, z = q.unbind(dim=-1)
+    r00 = 1.0 - 2.0 * (y * y + z * z)
+    r01 = 2.0 * (x * y - z * w)
+    r02 = 2.0 * (x * z + y * w)
+    r10 = 2.0 * (x * y + z * w)
+    r11 = 1.0 - 2.0 * (x * x + z * z)
+    r12 = 2.0 * (y * z - x * w)
+    r20 = 2.0 * (x * z - y * w)
+    r21 = 2.0 * (y * z + x * w)
+    r22 = 1.0 - 2.0 * (x * x + y * y)
+    return torch.stack(
+        [
+            torch.stack([r00, r01, r02], dim=-1),
+            torch.stack([r10, r11, r12], dim=-1),
+            torch.stack([r20, r21, r22], dim=-1),
+        ],
+        dim=-2,
+    )
+
+
+def rotate_camp_batch_so3(
+    point_field: torch.Tensor,  # (B, M, 20)
+    cand_summary: torch.Tensor, # (B, 39)
+    ref_61d: torch.Tensor,      # (B, 61)
+    rot_mats: torch.Tensor,     # (B, 3, 3)
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact simultaneous SO(3) rotation of (20D point_field, 39D summary, 61D ref).
+
+    Preserves paired_grasp_manifold_distance and extract_surface_normal_signature equivariance
+    to machine precision, teaching zero-shot orientation-agnostic 3D contact geometry.
+    """
+    pf = point_field.clone()
+    pf[:, :, 0:3] = torch.einsum("bmj,bij->bmi", pf[:, :, 0:3], rot_mats)
+    pf[:, :, 3:6] = F.normalize(torch.einsum("bmj,bij->bmi", pf[:, :, 3:6], rot_mats), dim=-1)
+
+    cs = cand_summary.clone()
+    cs[:, 0:18] = torch.einsum("bgj,bij->bgi", cs[:, 0:18].reshape(-1, 6, 3), rot_mats).reshape(-1, 18)
+    cs[:, 24:33] = torch.einsum("bkj,bij->bki", cs[:, 24:33].reshape(-1, 3, 3), rot_mats).reshape(-1, 9)
+    cs[:, 34:37] = torch.einsum("bj,bij->bi", cs[:, 34:37], rot_mats)
+
+    rf = ref_61d.clone()
+    rf[:, 0:18] = torch.einsum("bgj,bij->bgi", rf[:, 0:18].reshape(-1, 6, 3), rot_mats).reshape(-1, 18)
+    rf[:, 24:33] = torch.einsum("bkj,bij->bki", rf[:, 24:33].reshape(-1, 3, 3), rot_mats).reshape(-1, 9)
+    rf[:, 34:37] = torch.einsum("bj,bij->bi", rf[:, 34:37], rot_mats)
+    rf[:, 37:55] = torch.einsum("bgj,bij->bgi", rf[:, 37:55].reshape(-1, 6, 3), rot_mats).reshape(-1, 18)
+    return pf, cs, rf
 
 
 def apply_symmetric_camp_jitter(
@@ -476,6 +601,56 @@ def apply_symmetric_camp_jitter(
     s[:, 18:24] = (s[:, 18:24] * act_scale).clamp(0.0, 1.0)
     s[:, 24:33] = _orthonormalize_palm_flat(s[:, 24:33] + torch.randn_like(s[:, 24:33]) * 0.012)
     return f, s
+
+
+def apply_strict_self_ref_jitter(
+    fields: torch.Tensor,
+    summaries: torch.Tensor,
+    *,
+    pos_strength: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build Strict Self-Ref (cand_pos_field, cand_pos_sum, ref_61d) from single-frame experts.
+
+    - `ref_61d` stays strictly on the single-frame SO(3) + surface-normal manifold (tiny sensor jitter).
+    - `(cand_pos_field, cand_pos_sum)` adds calibrated cross-hand (MANO -> robot) & cross-instance
+      geometry tolerance around the SAME single grasp so the discriminator enforces strict 1-to-1
+      pose/finger alignment without overfitting to zero-difference self-identity.
+    """
+    bsz = fields.shape[0]
+    dev = fields.device
+    st = float(pos_strength)
+
+    # 1. Single-frame reference (mild manifold-preserving jitter -> prevents memorizing exact discrete rows)
+    rf = fields.clone()
+    rs = summaries.clone()
+    rf[:, :, :3] += torch.randn_like(rf[:, :, :3]) * 0.006
+    rf[:, :, 3:6] = F.normalize(rf[:, :, 3:6] + torch.randn_like(rf[:, :, 3:6]) * 0.010, dim=-1)
+    r_sc = torch.empty(bsz, 1, 12, device=dev).uniform_(0.94, 1.06)
+    rf[:, :, 7:19] = (rf[:, :, 7:19] * r_sc).clamp(0.0, 1.0)
+    rf[:, :, 19:20] = rf[:, :, 8:13].max(dim=-1, keepdim=True).values
+    rs[:, :18] += torch.randn_like(rs[:, :18]) * 0.008
+    rs[:, 18:24] = (rs[:, 18:24] * torch.empty(bsz, 6, device=dev).uniform_(0.95, 1.05)).clamp(0.0, 1.0)
+    rs[:, 24:33] = _orthonormalize_palm_flat(rs[:, 24:33] + torch.randn_like(rs[:, 24:33]) * 0.008)
+    rs[:, 33:34] = (rs[:, 33:34] + torch.randn_like(rs[:, 33:34]) * 0.008).clamp(0.0, 1.0)
+    rs[:, 34:37] += torch.randn_like(rs[:, 34:37]) * 0.008
+    ref_61d = torch.cat([rs[:, :GEOM_SUM_DIM], extract_surface_normal_signature(rf)], dim=-1)
+
+    # 2. Positive candidate around the SAME single grasp (cross-hand & cross-instance tolerance)
+    pf = fields.clone()
+    ps = summaries.clone()
+    pf[:, :, :3] += torch.randn_like(pf[:, :, :3]) * (0.014 * st)
+    pf[:, :, 3:6] = F.normalize(pf[:, :, 3:6] + torch.randn_like(pf[:, :, 3:6]) * (0.030 * st), dim=-1)
+    c_sc = torch.empty(bsz, 1, 12, device=dev).uniform_(1.0 - 0.18 * st, 1.0 + 0.18 * st)
+    pf[:, :, 7:19] = (pf[:, :, 7:19] * c_sc + torch.randn_like(pf[:, :, 7:19]) * (0.015 * st)).clamp(0.0, 1.0)
+    pf[:, :, 19:20] = pf[:, :, 8:13].max(dim=-1, keepdim=True).values
+
+    ps[:, :18] += torch.randn_like(ps[:, :18]) * (0.032 * st)
+    a_sc = torch.empty(bsz, 6, device=dev).uniform_(1.0 - 0.14 * st, 1.0 + 0.14 * st)
+    ps[:, 18:24] = (ps[:, 18:24] * a_sc).clamp(0.0, 1.0)
+    ps[:, 24:33] = _orthonormalize_palm_flat(ps[:, 24:33] + torch.randn_like(ps[:, 24:33]) * (0.045 * st))
+    ps[:, 33:34] = (ps[:, 33:34] + torch.randn_like(ps[:, 33:34]) * (0.025 * st)).clamp(0.0, 1.0)
+    ps[:, 34:37] += torch.randn_like(ps[:, 34:37]) * (0.020 * st)
+    return pf, ps, ref_61d
 
 
 def compute_camp_disc_loss(
@@ -605,7 +780,17 @@ class OnlineCAMPRunner:
         # - pure_geom_61d=True  -> (R, 61) [ref_summary_37d, ref_surf_sig_24d] (no intent_code, no lookup table)
         # - pure_geom_61d=False -> (R, 39) legacy mode_prototypes
         # Note: self.mode_prototypes ALWAYS stays (R, 39) for seamless 39D policy observation compatibility.
+        self.mode_multi_refs_61d: torch.Tensor | None = None
+        self.exp_ref_61d: torch.Tensor | None = None
+        self.single_ref_mode: bool = bool(payload.get("single_ref_mode", False))
+        self.softmin_tau: float = float(payload.get("softmin_tau", 0.15))
         if self.disc.pure_geom_61d:
+            if "expert_ref_61d" in payload and payload["expert_ref_61d"] is not None:
+                self.exp_ref_61d = payload["expert_ref_61d"].to(self.device, dtype=torch.float32)
+            elif self.exp_fields.shape[0] > 0:
+                with torch.no_grad():
+                    exp_surfs = extract_surface_normal_signature(self.exp_fields)
+                    self.exp_ref_61d = torch.cat([self.exp_summaries[:, :GEOM_SUM_DIM], exp_surfs], dim=-1)
             if "mode_ref_61d" in payload:
                 self.mode_ref_61d = payload["mode_ref_61d"].to(self.device, dtype=torch.float32)
             else:
@@ -615,8 +800,11 @@ class OnlineCAMPRunner:
                 self.mode_ref_61d = torch.cat(
                     [self.mode_prototypes[:, :GEOM_SUM_DIM], ref_surfs], dim=-1
                 )
+            if "mode_multi_refs_61d" in payload and payload["mode_multi_refs_61d"] is not None:
+                self.mode_multi_refs_61d = payload["mode_multi_refs_61d"].to(self.device, dtype=torch.float32)
             self.disc_cond_table = self.mode_ref_61d
-            self.geom_weight = 0.5 if self._geom_weight_override is None else float(self._geom_weight_override)
+            default_gw = float(payload.get("geom_weight", 0.0 if self.disc.energy_mode else 0.5))
+            self.geom_weight = default_gw if self._geom_weight_override is None else float(self._geom_weight_override)
         else:
             self.mode_ref_61d = None
             self.disc_cond_table = self.mode_prototypes
@@ -802,6 +990,31 @@ class OnlineCAMPRunner:
         return agg
 
     @torch.no_grad()
+    def sample_mode_single_refs(
+        self,
+        mode_ids: torch.Tensor,
+        fixed_exp_offset: int | None = None,
+    ) -> torch.Tensor:
+        """Sample a real single-frame 61D expert ref for each entry in `mode_ids` (no mean averaging)."""
+        mids = mode_ids.to(device=self.device, dtype=torch.long)
+        if self.exp_ref_61d is None or not self.disc.pure_geom_61d:
+            return self.disc_cond_table[mids].clone()
+        out = self.mode_ref_61d[mids].clone()
+        for mid in torch.unique(mids).tolist():
+            mid_int = int(mid)
+            pool = self.mode_to_exp_idx.get(mid_int)
+            if pool is None or pool.numel() == 0:
+                continue
+            mask = mids == mid_int
+            cnt = int(mask.sum().item())
+            if fixed_exp_offset is not None:
+                pick = torch.full((cnt,), int(fixed_exp_offset) % int(pool.numel()), device=self.device, dtype=torch.long)
+            else:
+                pick = torch.randint(0, int(pool.numel()), (cnt,), device=self.device)
+            out[mask] = self.exp_ref_61d[pool[pick]]
+        return out
+
+    @torch.no_grad()
     def score_batch(
         self,
         hand: HandState,
@@ -814,8 +1027,14 @@ class OnlineCAMPRunner:
         obj_rot_w: torch.Tensor | None = None,
         obj_pos_w: torch.Tensor | None = None,
         record_replay: bool = False,
+        ref_geom_61d: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        disc_cond = self.disc_cond_table[mode_ids]
+        use_custom_ref = ref_geom_61d is not None and self.disc.pure_geom_61d
+        disc_cond = (
+            ref_geom_61d.to(device=self.device, dtype=torch.float32)
+            if use_custom_ref
+            else self.disc_cond_table[mode_ids]
+        )
         intent_code = None if self.disc.pure_geom_61d else self.mode_prototypes[mode_ids][:, 37:39]
         feats = extract_object_centric_interaction(
             hand=hand,
@@ -839,9 +1058,19 @@ class OnlineCAMPRunner:
 
         if self.device.type == "cuda":
             with torch.amp.autocast("cuda", dtype=torch.float16):
-                amp_s = self.disc.predict_amp_score(pf, cs, disc_cond).float()
+                if (not use_custom_ref) and self.mode_multi_refs_61d is not None:
+                    amp_s = self.disc.predict_multimodal_score(
+                        pf, cs, self.mode_multi_refs_61d[mode_ids], tau=self.softmin_tau
+                    ).float()
+                else:
+                    amp_s = self.disc.predict_amp_score(pf, cs, disc_cond).float()
         else:
-            amp_s = self.disc.predict_amp_score(pf, cs, disc_cond)
+            if (not use_custom_ref) and self.mode_multi_refs_61d is not None:
+                amp_s = self.disc.predict_multimodal_score(
+                    pf, cs, self.mode_multi_refs_61d[mode_ids], tau=self.softmin_tau
+                )
+            else:
+                amp_s = self.disc.predict_amp_score(pf, cs, disc_cond)
 
         if self.disc.pure_geom_61d and self.geom_weight > 0.0:
             cand_surf = extract_surface_normal_signature(pf)
