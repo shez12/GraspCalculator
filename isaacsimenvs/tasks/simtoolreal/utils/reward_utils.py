@@ -153,6 +153,10 @@ def compute_rewards(env) -> torch.Tensor:
         success_steps=term_cfg.success_steps,
         force_consecutive=term_cfg.force_consecutive_near_goal_steps,
     )
+    bonus_min = float(getattr(rew_cfg, "grasp_score_bonus_min_mult", 1.0))
+    if bonus_min < 1.0 and hasattr(env, "_latest_grasp_score"):
+        score_mult = bonus_min + (1.0 - bonus_min) * env._latest_grasp_score.clamp(0.0, 1.0)
+        bonus = bonus * score_mult
 
     reward = lift_rew + lift_bonus_rew + ft_rew + kp_rew + kuka_pen + hand_pen + bonus + grasp_rew
     env._reward_terms = {

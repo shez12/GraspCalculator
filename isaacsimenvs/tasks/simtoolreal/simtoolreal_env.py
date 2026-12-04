@@ -37,16 +37,23 @@ class SimToolRealEnv(DirectRLEnv):
     ) -> None:
         # Override obs/state space from configured field lists before
         # DirectRLEnv / rl_games observes the configclass.
+        # Ordering invariant for PointNetA2CBuilder: `grasp_ref_feat` MUST sit immediately before
+        # `object_pointcloud` so `cond = raw_proprio[:, p_end - cond_dim : p_end]` slices it cleanly.
+        pre_cond = ("palm_rot_in_obj",) if getattr(cfg.obs, "use_palm_rot_in_obj", False) else ()
+        ref_field = ("grasp_ref_feat",) if getattr(cfg.obs, "use_grasp_ref_feat", False) else ()
         if getattr(cfg.obs, "use_pointcloud_obs", False):
             drop = {"keypoints_rel_palm", "keypoints_rel_goal", "object_scales"}
-            extra_pre = ("grasp_ref_feat",) if getattr(cfg.obs, "use_grasp_ref_feat", False) else ()
-            cfg.obs.obs_list = tuple(f for f in cfg.obs.obs_list if f not in drop) + extra_pre + ("object_pointcloud",)
-            cfg.obs.state_list = tuple(f for f in cfg.obs.state_list if f not in drop) + extra_pre + ("object_pointcloud",)
-        elif getattr(cfg.obs, "use_grasp_ref_feat", False):
-            cfg.obs.obs_list = tuple(cfg.obs.obs_list) + ("grasp_ref_feat",)
-            cfg.obs.state_list = tuple(cfg.obs.state_list) + ("grasp_ref_feat",)
-        cfg.observation_space = compute_obs_dim(cfg.obs.obs_list)
-        cfg.state_space = compute_obs_dim(cfg.obs.state_list)
+            cfg.obs.obs_list = (
+                tuple(f for f in cfg.obs.obs_list if f not in drop) + pre_cond + ref_field + ("object_pointcloud",)
+            )
+            cfg.obs.state_list = (
+                tuple(f for f in cfg.obs.state_list if f not in drop) + pre_cond + ref_field + ("object_pointcloud",)
+            )
+        elif pre_cond or ref_field:
+            cfg.obs.obs_list = tuple(cfg.obs.obs_list) + pre_cond + ref_field
+            cfg.obs.state_list = tuple(cfg.obs.state_list) + pre_cond + ref_field
+        cfg.observation_space = compute_obs_dim(cfg.obs.obs_list, obs_cfg=cfg.obs)
+        cfg.state_space = compute_obs_dim(cfg.obs.state_list, obs_cfg=cfg.obs)
 
         super().__init__(cfg, render_mode, **kwargs)  # runs _setup_scene
         apply_physx_material_properties(self)

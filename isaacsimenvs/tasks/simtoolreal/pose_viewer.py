@@ -368,6 +368,9 @@ class SimToolRealPoseViewerWrapper(gym.Wrapper):
         inner = self.env.unwrapped
         if not hasattr(inner, "get_student_obs"):
             return None
+        s_cfg = getattr(getattr(inner, "cfg", None), "student_obs", None)
+        if s_cfg is not None and not getattr(s_cfg, "enabled", False):
+            return None
         try:
             student_obs = inner.get_student_obs()
         except Exception as exc:

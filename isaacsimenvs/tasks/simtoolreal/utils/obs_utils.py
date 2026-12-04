@@ -51,8 +51,9 @@ OBS_FIELD_SIZES: dict[str, int] = {
     "progress": 1,
     "successes": 1,
     "reward": 1,
-    "grasp_ref_feat": 39,  # 24 pose + 12 contact_mat + 3 loc (s_ax, ori_hand, ori_palm)
-    "object_pointcloud": 128 * 8,  # 1024 (xyz_rel_palm + afford_mask + s_ax + goal_disp)
+    "palm_rot_in_obj": 9,  # R_obj^T @ R_palm flattened (same canonical frame as ref R_palm_canon)
+    "grasp_ref_feat": 39,  # 39D legacy or 61D pure-geometry (resolved in compute_obs_dim)
+    "object_pointcloud": 128 * 8,  # 1024 (8D) or 1408 (11D with normals; resolved in compute_obs_dim)
 }
 
 
@@ -100,13 +101,14 @@ def _compute_asset_s_ax(
     return s_ax.unsqueeze(-1).contiguous()
 
 
-def _ensure_obs_pointcloud_buffers(env) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Lazily prepare (A, 128, 3) local points, (A, 128, 1) or (R, A, 128, 1) affordance masks, and s_ax on GPU."""
+def _ensure_obs_pointcloud_buffers(env) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Lazily prepare (A, 128, 3) local points & normals, (A, 128, 1) or (R, A, 128, 1) affordance masks, and s_ax on GPU."""
     pts = getattr(env, "_obs_asset_pts", None)
+    nrm = getattr(env, "_obs_asset_nrm", None)
     aff = getattr(env, "_obs_asset_afford", None)
     sax = getattr(env, "_obs_asset_s_ax", None)
-    if pts is not None and aff is not None and sax is not None:
-        return pts, aff, sax
+    if pts is not None and nrm is not None and aff is not None and sax is not None:
+        return pts, nrm, aff, sax
     n_pts = 128
     clouds = getattr(env, "_asset_clouds", None)
     idx = None
@@ -116,12 +118,18 @@ def _ensure_obs_pointcloud_buffers(env) -> tuple[torch.Tensor, torch.Tensor, tor
         m = raw_pts.shape[1]
         idx = torch.linspace(0, m - 1, n_pts).long()
         pts = raw_pts[:, idx].to(device=env.device, dtype=torch.float32).contiguous()
+        if "normals" in clouds:
+            nrm = clouds["normals"][:, idx].to(device=env.device, dtype=torch.float32).contiguous()
+            nrm = torch.nn.functional.normalize(nrm, dim=-1)
+        else:
+            nrm = torch.zeros_like(pts)
+            nrm[..., 2] = 1.0
         aff = raw_aff[:, idx].unsqueeze(-1).to(device=env.device, dtype=torch.float32).contiguous()
     else:
         # Fallback for procedural / single-URDF eval: sample 128 pts from each URDF
         import trimesh, numpy as np, xml.etree.ElementTree as ET
         from pathlib import Path
-        all_p, all_a = [], []
+        all_p, all_n, all_a = [], [], []
         for upath in env._object_urdf_paths:
             u = Path(upath)
             tree = ET.parse(u)
@@ -134,14 +142,22 @@ def _ensure_obs_pointcloud_buffers(env) -> tuple[torch.Tensor, torch.Tensor, tor
                         meshes.append(trimesh.load(mp, force="mesh", process=False))
             if meshes:
                 comb = trimesh.util.concatenate(meshes)
-                sp, _ = trimesh.sample.sample_surface(comb, n_pts)
+                sp, fi = trimesh.sample.sample_surface(comb, n_pts)
                 sp = np.asarray(sp, dtype=np.float32)
+                sn = np.asarray(comb.face_normals[fi], dtype=np.float32)
             else:
                 sp = np.zeros((n_pts, 3), dtype=np.float32)
+                sn = np.zeros((n_pts, 3), dtype=np.float32)
+                sn[:, 2] = 1.0
             all_p.append(sp)
+            all_n.append(sn)
             # Heuristic affordance: x <= 0 is handle in canonical/DexToolBench frame
             all_a.append((sp[:, 0] <= 0.0).astype(np.float32)[:, None])
         pts = torch.from_numpy(np.stack(all_p)).to(device=env.device, dtype=torch.float32).contiguous()
+        nrm = torch.nn.functional.normalize(
+            torch.from_numpy(np.stack(all_n)).to(device=env.device, dtype=torch.float32).contiguous(),
+            dim=-1,
+        )
         aff = torch.from_numpy(np.stack(all_a)).to(device=env.device, dtype=torch.float32).contiguous()
     local_ax = clouds.get("local_axis") if clouds is not None else None
     sax = _compute_asset_s_ax(pts, aff, local_axis=local_ax)
@@ -158,22 +174,24 @@ def _ensure_obs_pointcloud_buffers(env) -> tuple[torch.Tensor, torch.Tensor, tor
         env._obs_ref_afford = None
         env._obs_ref_s_ax = None
     env._obs_asset_pts = pts
+    env._obs_asset_nrm = nrm
     env._obs_asset_afford = aff
     env._obs_asset_s_ax = sax
-    return pts, aff, sax
+    return pts, nrm, aff, sax
 
 
-def _env_pointcloud_local_attrs(env) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return per-env (local_pts, aff_mask, s_ax) each shaped (N, 128, *), conditioned on active ref_id in multi-mode."""
-    asset_pts, asset_aff, asset_sax = _ensure_obs_pointcloud_buffers(env)
+def _env_pointcloud_local_attrs(env) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return per-env (local_pts, local_nrm, aff_mask, s_ax) each shaped (N, 128, *), conditioned on active ref_id."""
+    asset_pts, asset_nrm, asset_aff, asset_sax = _ensure_obs_pointcloud_buffers(env)
     aidx = env._object_asset_index_per_env
     local_pts = asset_pts[aidx]
+    local_nrm = asset_nrm[aidx]
     ref_aff = getattr(env, "_obs_ref_afford", None)
     ref_sax = getattr(env, "_obs_ref_s_ax", None)
     ref_ids = getattr(env, "_grasp_env_ref_ids", None)
     if ref_aff is not None and ref_sax is not None and ref_ids is not None:
-        return local_pts, ref_aff[ref_ids, aidx], ref_sax[ref_ids, aidx]
-    return local_pts, asset_aff[aidx], asset_sax[aidx]
+        return local_pts, local_nrm, ref_aff[ref_ids, aidx], ref_sax[ref_ids, aidx]
+    return local_pts, local_nrm, asset_aff[aidx], asset_sax[aidx]
 
 
 def _compute_pointcloud_obs(
@@ -184,8 +202,8 @@ def _compute_pointcloud_obs(
     goal_rot: torch.Tensor,
     palm_pos: torch.Tensor,
 ) -> torch.Tensor:
-    """Return (N, 128, 8) tensor: [curr_pts - palm_pos, afford_mask, s_ax, goal_pts - curr_pts]."""
-    local_pts, aff_mask, s_ax = _env_pointcloud_local_attrs(env)
+    """Return (N, 128, 8) or (N, 128, 11) tensor: [rel_palm, (curr_nrm), afford_mask, s_ax, to_goal]."""
+    local_pts, local_nrm, aff_mask, s_ax = _env_pointcloud_local_attrs(env)
     n, m, _ = local_pts.shape
 
     q_obj = obj_rot.unsqueeze(1).expand(n, m, 4).reshape(-1, 4)
@@ -196,12 +214,23 @@ def _compute_pointcloud_obs(
     goal_pts = quat_apply(q_goal, flat_pts).reshape(n, m, 3) + goal_pos.unsqueeze(1)
     rel_palm = curr_pts - palm_pos.unsqueeze(1)
     to_goal = goal_pts - curr_pts
+    if getattr(env.cfg.obs, "use_pointcloud_normals", False):
+        curr_nrm = quat_apply(q_obj, local_nrm.reshape(-1, 3)).reshape(n, m, 3)
+        return torch.cat([rel_palm, curr_nrm, aff_mask, s_ax, to_goal], dim=-1)
     return torch.cat([rel_palm, aff_mask, s_ax, to_goal], dim=-1)
 
 
-def compute_obs_dim(field_list) -> int:
+def compute_obs_dim(field_list, obs_cfg=None) -> int:
     """Return total tensor dim for an ordered list of obs field names."""
-    return sum(OBS_FIELD_SIZES[f] for f in field_list)
+    total = 0
+    for f in field_list:
+        if f == "grasp_ref_feat" and obs_cfg is not None and getattr(obs_cfg, "use_pure_geom_61d_ref", False):
+            total += 61
+        elif f == "object_pointcloud" and obs_cfg is not None and getattr(obs_cfg, "use_pointcloud_normals", False):
+            total += 128 * 11
+        else:
+            total += OBS_FIELD_SIZES[f]
+    return total
 
 
 def _stack_obs_dict(obs_dict: dict[str, torch.Tensor], field_list) -> torch.Tensor:
@@ -261,19 +290,41 @@ def _episode_start(env) -> torch.Tensor:
     return (env.episode_length_buf == 0) & (env._successes == 0)
 
 
+def _quat_wxyz_to_rotmat(q: torch.Tensor) -> torch.Tensor:
+    """Convert (N, 4) wxyz unit quaternion to (N, 3, 3) rotation matrix."""
+    w, x, y, z = q.unbind(-1)
+    return torch.stack(
+        [
+            1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w),
+            2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w),
+            2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y),
+        ],
+        dim=-1,
+    ).view(*q.shape[:-1], 3, 3)
+
+
 def _sample_delay(
     queue: torch.Tensor,
     values: torch.Tensor,
     env,
     flush: torch.Tensor | None = None,
+    delay_attr: str = "_obs_delay_idx",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Push current values into a rolling queue and sample per-env delay."""
+    """Push current values into a rolling queue and apply per-episode constant delay."""
+    delay_buf = getattr(env, delay_attr, None)
+    if delay_buf is None or delay_buf.shape[0] != env.num_envs:
+        delay_buf = torch.randint(0, queue.shape[1], (env.num_envs,), device=env.device)
+        setattr(env, delay_attr, delay_buf)
+
     if flush is not None and flush.any():
         queue[flush] = values[flush].unsqueeze(1).expand(-1, queue.shape[1], -1)
+        delay_buf[flush] = torch.randint(
+            0, queue.shape[1], (int(flush.sum().item()),), device=env.device
+        )
 
     queue = torch.roll(queue, shifts=1, dims=1)
     queue[:, 0, :] = values
-    idx = torch.randint(0, queue.shape[1], (env.num_envs,), device=env.device)
+    idx = delay_buf.clamp(max=queue.shape[1] - 1)
     delayed = queue[torch.arange(env.num_envs, device=env.device), idx]
     return queue, delayed
 
@@ -314,7 +365,7 @@ def compute_intermediate_values(env) -> None:
     # P0-1: guide fingertips toward the functional affordance surface (afford_mask > 0.5)
     # instead of the object geometric/mass center (critical for L-shaped tools like trigger_sprayer/power_drill).
     if getattr(env, "_asset_clouds", None) is not None and getattr(env, "_object_asset_index_per_env", None) is not None:
-        pts_local, aff_env, _ = _env_pointcloud_local_attrs(env)
+        pts_local, _, aff_env, _ = _env_pointcloud_local_attrs(env)
         aff_bool = aff_env.squeeze(-1) > 0.5  # (N, 128)
         has_aff = aff_bool.any(dim=-1)  # (N,)
         pts_w = quat_apply(
@@ -442,7 +493,7 @@ def _apply_object_state_dr(env, obj_pos, obj_rot, obj_linvel, obj_angvel):
     dr = env.cfg.domain_randomization
     state = torch.cat([obj_pos, obj_rot, obj_linvel, obj_angvel], dim=-1)
     env._object_state_queue, delayed = _sample_delay(
-        env._object_state_queue, state, env, flush=_episode_start(env)
+        env._object_state_queue, state, env, flush=_episode_start(env), delay_attr="_object_state_delay_idx"
     )
     noisy_pos = delayed[:, 0:3] + torch.randn_like(delayed[:, 0:3]) * dr.object_state_xyz_noise_std
     noisy_rot = _perturb_quat(delayed[:, 3:7], dr.object_state_rotation_noise_degrees)
@@ -453,7 +504,7 @@ def _apply_object_state_dr(env, obj_pos, obj_rot, obj_linvel, obj_angvel):
 def _apply_obs_delay(env, policy_tensor: torch.Tensor) -> torch.Tensor:
     """Apply per-env policy-observation delay."""
     env._obs_queue, delayed = _sample_delay(
-        env._obs_queue, policy_tensor, env, flush=_episode_start(env)
+        env._obs_queue, policy_tensor, env, flush=_episode_start(env), delay_attr="_obs_delay_idx"
     )
     return delayed
 
@@ -566,13 +617,28 @@ def build_observations(env) -> dict[str, torch.Tensor]:
             joint_vel + torch.randn_like(joint_vel) * dr.joint_velocity_obs_noise_std
         )
 
+    if "palm_rot_in_obj" in env.cfg.obs.obs_list or "palm_rot_in_obj" in env.cfg.obs.state_list:
+        r_palm = _quat_wxyz_to_rotmat(palm_rot)
+        r_obj_clean = _quat_wxyz_to_rotmat(obj_rot)
+        r_obj_noisy = _quat_wxyz_to_rotmat(noisy_obj_rot)
+        obs_clean["palm_rot_in_obj"] = torch.bmm(r_obj_clean.transpose(1, 2), r_palm).reshape(env.num_envs, 9)
+        obs_noisy["palm_rot_in_obj"] = torch.bmm(r_obj_noisy.transpose(1, 2), r_palm).reshape(env.num_envs, 9)
+
     if "grasp_ref_feat" in env.cfg.obs.obs_list or "grasp_ref_feat" in env.cfg.obs.state_list:
-        ref_feats = getattr(env, "_grasp_ref_feats", None)
+        use_61d = bool(getattr(env.cfg.obs, "use_pure_geom_61d_ref", False))
         ref_ids = getattr(env, "_grasp_env_ref_ids", None)
-        if ref_feats is not None and ref_ids is not None:
-            rf = ref_feats[ref_ids]
+        if use_61d:
+            ref_feats = getattr(env, "_grasp_ref_feats_61d", None)
+            if ref_feats is not None and ref_ids is not None:
+                rf = ref_feats[ref_ids]
+            else:
+                rf = torch.zeros((env.num_envs, 61), device=env.device, dtype=torch.float32)
         else:
-            rf = torch.zeros((env.num_envs, 39), device=env.device, dtype=torch.float32)
+            ref_feats = getattr(env, "_grasp_ref_feats", None)
+            if ref_feats is not None and ref_ids is not None:
+                rf = ref_feats[ref_ids]
+            else:
+                rf = torch.zeros((env.num_envs, 39), device=env.device, dtype=torch.float32)
         obs_clean["grasp_ref_feat"] = rf
         obs_noisy["grasp_ref_feat"] = rf
 
@@ -633,6 +699,7 @@ def _apply_student_tensor_delay(
         flat_values,
         env,
         flush=_episode_start(env),
+        delay_attr=f"{queue_attr}_delay_idx",
     )
     setattr(env, queue_attr, queue)
     return delayed.reshape_as(values)

@@ -23,6 +23,8 @@ params:
       point_dim: 8
       units: [64, 128, 128]
       out_dim: 128
+      cond_dim: 0
+      num_queries: 6
     space:
       continuous:
         mu_activation: None
@@ -67,6 +69,8 @@ params:
     per_cat_advantage_norm: False
     per_cat_advantage_floor_ratio: 0.2
     per_cat_advantage_clip: 8.0
+    camp_disc_updates: 0
+    camp_disc_batch_size: 512
     reward_shaper:
       scale_value: 0.01
     num_actors: ${....env.scene.num_envs}
@@ -109,6 +113,8 @@ params:
           point_dim: 8
           units: [64, 128, 128]
           out_dim: 128
+          cond_dim: 0
+          num_queries: 6
         mlp:
           units: [1024, 1024, 512, 512]
           activation: elu
