@@ -351,18 +351,27 @@ def init_grasp_scorer(env) -> None:
 
     # Pre-cache 39-dim morphology-invariant ref feature table (R, 39) & per-env ref index (N,)
     # for goal-conditioned policy/critic observations (supports future multi-ref sampling per object).
+    env._grasp_env_ref_61d = None
     if getattr(env, "_camp_runner", None) is not None:
         env._grasp_ref_feats = env._camp_runner.mode_prototypes.clone()
         if getattr(env._camp_runner, "mode_ref_61d", None) is not None:
             env._grasp_ref_feats_61d = env._camp_runner.mode_ref_61d.clone()
         else:
             env._grasp_ref_feats_61d = None
+        use_single_ref = (
+            bool(getattr(rew, "grasp_score_single_ref_sampling", False))
+            and getattr(env._camp_runner, "exp_ref_61d", None) is not None
+        )
+        if use_single_ref:
+            env._grasp_env_ref_61d = torch.zeros((env.num_envs, 61), dtype=torch.float32, device=env.device)
         if env._grasp_multi_mode and env._grasp_cat_to_ref_ids is not None:
             env._grasp_env_ref_ids = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
             sample_env_ref_ids(env, torch.arange(env.num_envs, device=env.device, dtype=torch.long))
             reinit_multi_ref_curriculum(env)
         else:
             env._grasp_env_ref_ids = env._grasp_asset_cat_ids[env._object_asset_index_per_env].clone()
+            if env._grasp_env_ref_61d is not None:
+                env._grasp_env_ref_61d[:] = env._camp_runner.sample_mode_single_refs(env._grasp_env_ref_ids)
     elif env._grasp_scorers_by_cat:
         num_refs = len(env._grasp_scorers_by_cat)
         feats = []
@@ -400,35 +409,39 @@ def init_grasp_scorer(env) -> None:
         f"afford='{rew.grasp_score_afford_part}' trigger=({trig}) "
         f"assets={n_assets} scale={rew.grasp_score_rew_scale} "
         f"pot_scale={getattr(rew, 'grasp_score_potential_scale', 0.0)} "
-        f"pre_lift_mult={getattr(rew, 'grasp_score_pre_lift_mult', 1.0)}"
+        f"pre_lift_mult={getattr(rew, 'grasp_score_pre_lift_mult', 1.0)} "
+        f"single_ref={env._grasp_env_ref_61d is not None}"
     )
 
 
 def sample_env_ref_ids(env, env_ids: torch.Tensor, fixed_mode_idx: int | None = None) -> None:
-    """Sample a candidate reference ID per env in `env_ids` according to its asset category."""
-    if not getattr(env, "_grasp_multi_mode", False):
-        return
-    cat_to_rids = getattr(env, "_grasp_cat_to_ref_ids", None)
-    cat_ids_per_asset = getattr(env, "_grasp_asset_cat_ids", None)
-    asset_idx = getattr(env, "_object_asset_index_per_env", None)
-    if not cat_to_rids or cat_ids_per_asset is None or asset_idx is None:
-        return
+    """Sample a candidate reference ID (and optional single-frame 61D expert ref) per env in `env_ids`."""
     if env_ids.numel() == 0:
         return
-    cids = cat_ids_per_asset[asset_idx[env_ids]]
-    new_rids = env._grasp_env_ref_ids[env_ids].clone()
-    for cid_int, cand_rids in cat_to_rids.items():
-        m = cids == cid_int
-        cnt = int(m.sum().item())
-        if cnt == 0:
-            continue
-        k = int(cand_rids.numel())
-        if fixed_mode_idx is not None:
-            pick = torch.full((cnt,), int(fixed_mode_idx) % k, dtype=torch.long, device=env.device)
-        else:
-            pick = torch.randint(0, k, (cnt,), device=env.device)
-        new_rids[m] = cand_rids[pick]
-    env._grasp_env_ref_ids[env_ids] = new_rids
+    if getattr(env, "_grasp_multi_mode", False):
+        cat_to_rids = getattr(env, "_grasp_cat_to_ref_ids", None)
+        cat_ids_per_asset = getattr(env, "_grasp_asset_cat_ids", None)
+        asset_idx = getattr(env, "_object_asset_index_per_env", None)
+        if cat_to_rids and cat_ids_per_asset is not None and asset_idx is not None:
+            cids = cat_ids_per_asset[asset_idx[env_ids]]
+            new_rids = env._grasp_env_ref_ids[env_ids].clone()
+            for cid_int, cand_rids in cat_to_rids.items():
+                m = cids == cid_int
+                cnt = int(m.sum().item())
+                if cnt == 0:
+                    continue
+                k = int(cand_rids.numel())
+                if fixed_mode_idx is not None:
+                    pick = torch.full((cnt,), int(fixed_mode_idx) % k, dtype=torch.long, device=env.device)
+                else:
+                    pick = torch.randint(0, k, (cnt,), device=env.device)
+                new_rids[m] = cand_rids[pick]
+            env._grasp_env_ref_ids[env_ids] = new_rids
+    if getattr(env, "_grasp_env_ref_61d", None) is not None and getattr(env, "_camp_runner", None) is not None:
+        env._grasp_env_ref_61d[env_ids] = env._camp_runner.sample_mode_single_refs(
+            env._grasp_env_ref_ids[env_ids],
+            fixed_exp_offset=getattr(env, "_force_single_ref_exp_idx", None),
+        )
 
 
 def reinit_multi_ref_curriculum(env) -> None:
@@ -540,6 +553,11 @@ def score_grasps(env, env_ids: torch.Tensor, record_replay: bool = False) -> dic
         po = env.object.data.root_pos_w[env_ids]
         aff_idx = mode_ids if env._camp_ref_aff_128.shape[0] > 1 else torch.zeros_like(mode_ids)
         aff_mask = env._camp_ref_aff_128[aff_idx, asset]
+        custom_ref_61d = (
+            env._grasp_env_ref_61d[env_ids]
+            if getattr(env, "_grasp_env_ref_61d", None) is not None
+            else None
+        )
         return env._camp_runner.score_batch(
             hand=hand,
             sign=env._grasp_hand.palm_normal_sign,
@@ -551,6 +569,7 @@ def score_grasps(env, env_ids: torch.Tensor, record_replay: bool = False) -> dic
             obj_rot_w=Ro,
             obj_pos_w=po,
             record_replay=record_replay,
+            ref_geom_61d=custom_ref_61d,
         )
 
     if getattr(env, "_grasp_scorers_by_cat", None):

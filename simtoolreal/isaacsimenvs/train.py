@@ -70,7 +70,12 @@ def main() -> None:
     )
     parser.add_argument("--capture_viewer_len", type=int, default=600)
     parser.add_argument("--capture_viewer_interval", type=int, default=6000)
-    parser.add_argument("--capture_viewer_env_id", type=int, default=0)
+    parser.add_argument(
+        "--capture_viewer_env_id",
+        type=int,
+        default=-1,
+        help="Env id to capture; -1 (default) randomly selects an object/env on every capture window.",
+    )
     parser.add_argument("--capture_viewer_wandb_key", default="interactive_viewer")
     parser.add_argument(
         "--capture_viewer_github_raw_base",

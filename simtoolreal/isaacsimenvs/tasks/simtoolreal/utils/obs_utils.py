@@ -628,8 +628,11 @@ def build_observations(env) -> dict[str, torch.Tensor]:
         use_61d = bool(getattr(env.cfg.obs, "use_pure_geom_61d_ref", False))
         ref_ids = getattr(env, "_grasp_env_ref_ids", None)
         if use_61d:
+            env_single_61 = getattr(env, "_grasp_env_ref_61d", None)
             ref_feats = getattr(env, "_grasp_ref_feats_61d", None)
-            if ref_feats is not None and ref_ids is not None:
+            if env_single_61 is not None:
+                rf = env_single_61
+            elif ref_feats is not None and ref_ids is not None:
                 rf = ref_feats[ref_ids]
             else:
                 rf = torch.zeros((env.num_envs, 61), device=env.device, dtype=torch.float32)

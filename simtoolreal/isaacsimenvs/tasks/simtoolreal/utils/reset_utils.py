@@ -611,7 +611,7 @@ def reset_env_state(env, env_ids: torch.Tensor) -> None:
     env._prev_episode_successes[env_ids] = env._successes[env_ids]
     if getattr(env, "_grasp_env_ref_ids", None) is not None and hasattr(env, "_prev_episode_ref_ids"):
         env._prev_episode_ref_ids[env_ids] = env._grasp_env_ref_ids[env_ids]
-    if getattr(env, "_grasp_multi_mode", False):
+    if getattr(env, "_grasp_multi_mode", False) or getattr(env, "_grasp_env_ref_61d", None) is not None:
         from .grasp_score_utils import sample_env_ref_ids
 
         sample_env_ref_ids(env, env_ids, fixed_mode_idx=getattr(env, "_force_multi_ref_mode_idx", None))

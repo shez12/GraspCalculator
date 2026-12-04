@@ -379,6 +379,8 @@ class RewardCfg:
     grasp_score_pre_lift_mult: float = 1.0
     # Softly scale reach_goal_bonus by `min_mult + (1 - min_mult) * latest_grasp_score` (1.0 = disabled / legacy)
     grasp_score_bonus_min_mult: float = 1.0
+    # Per-episode single-frame 61D reference sampling from each mode's real expert pool (no mean averaging)
+    grasp_score_single_ref_sampling: bool = False
 
 
 # ----------------------------------------------------------------------------
