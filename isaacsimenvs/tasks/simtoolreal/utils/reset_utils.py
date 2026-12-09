@@ -366,6 +366,13 @@ def _left_hand_base_yaw_rad(env, env_ids: torch.Tensor) -> torch.Tensor:
                 # Only flip +pi when strongly reversed (< -0.35), avoiding boundary jitter near 0
                 if sc is not None and getattr(sc, "ref_ori_lat", 0.0) < -0.35:
                     base = torch.where(gids == cid, base + math.pi, base)
+    # Per-env dynamic local axis (intent-agnostic dual-mask single-ref pool)
+    env_lax = getattr(env, "_grasp_env_lax_3", None)
+    if env_lax is not None:
+        lax = env_lax[env_ids]  # (n, 3)
+        valid_l = torch.norm(lax[:, :2], dim=-1) > 1e-3
+        yaw_l = torch.where(valid_l, torch.atan2(lax[:, 1], lax[:, 0]), torch.zeros_like(base))
+        return base - yaw_l
     # Subtract each asset's (or active ref's) local a_hat XY yaw so world a_hat aligns with center_rad
     ref_lax_table = getattr(env, "_grasp_ref_local_axis_per_asset", None)
     if (

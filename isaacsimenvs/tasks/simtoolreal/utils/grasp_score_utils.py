@@ -97,6 +97,10 @@ def init_grasp_scorer(env) -> None:
     env._grasp_ref_aff_per_asset = None
     env._grasp_ref_lab_per_asset = None
     env._grasp_ref_local_axis_per_asset = None
+    env._grasp_env_aff_128 = None
+    env._grasp_env_s_ax_128 = None
+    env._grasp_env_lax_3 = None
+    env._agnostic_pool_r61 = None
     env._grasp_backend = "analytic"
     env._grasp_terms = {k: torch.zeros(env.num_envs, device=env.device) for k in GRASP_TERMS}
     ref_dir = getattr(rew, "grasp_score_ref_dir", "")
@@ -362,16 +366,58 @@ def init_grasp_scorer(env) -> None:
             bool(getattr(rew, "grasp_score_single_ref_sampling", False))
             and getattr(env._camp_runner, "exp_ref_61d", None) is not None
         )
-        if use_single_ref:
+        agnostic_pool_path = str(getattr(rew, "grasp_score_agnostic_pool", "") or "").strip()
+        if agnostic_pool_path:
+            pool_data = torch.load(agnostic_pool_path, map_location="cpu", weights_only=False)
+            apools = pool_data["asset_pools"]
+            assert len(apools) == n_assets, f"Agnostic pool asset count {len(apools)} != env assets {n_assets}"
+            k_max = max(int(p["ref_61d"].shape[0]) for p in apools)
+            m_pts = env._grasp_obj_pts.shape[1]
+            idx128_cpu = torch.linspace(0, m_pts - 1, 128).long()
+            p_r61 = torch.zeros((n_assets, k_max, 61), dtype=torch.float32)
+            p_msem = torch.ones((n_assets, k_max, 128), dtype=torch.float32)
+            p_lsem = torch.zeros((n_assets, k_max, 3), dtype=torch.float32)
+            p_mgeo = torch.ones((n_assets, k_max, 3, 128), dtype=torch.float32)
+            p_lgeo = torch.zeros((n_assets, k_max, 3, 3), dtype=torch.float32)
+            p_cnt = torch.zeros((n_assets,), dtype=torch.long)
+            for ai, p in enumerate(apools):
+                k = int(p["ref_61d"].shape[0])
+                p_cnt[ai] = k
+                p_r61[ai, :k] = p["ref_61d"].float()
+                p_msem[ai, :k] = p["mask_sem_256"][:, idx128_cpu].float()
+                p_lsem[ai, :k] = p["lax_sem_3"].float()
+                p_mgeo[ai, :k] = p["mask_geo_3x256"][:, :, idx128_cpu].float()
+                p_lgeo[ai, :k] = p["lax_geo_3x3"].float()
+            env._agnostic_pool_r61 = p_r61.to(env.device).contiguous()
+            env._agnostic_pool_msem = p_msem.to(env.device).contiguous()
+            env._agnostic_pool_lsem = p_lsem.to(env.device).contiguous()
+            env._agnostic_pool_mgeo = p_mgeo.to(env.device).contiguous()
+            env._agnostic_pool_lgeo = p_lgeo.to(env.device).contiguous()
+            env._agnostic_pool_cnt = p_cnt.to(env.device).contiguous()
+            env._agnostic_geo_prob = float(getattr(rew, "grasp_score_geo_mask_prob", 0.50))
             env._grasp_env_ref_61d = torch.zeros((env.num_envs, 61), dtype=torch.float32, device=env.device)
-        if env._grasp_multi_mode and env._grasp_cat_to_ref_ids is not None:
-            env._grasp_env_ref_ids = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
+            env._grasp_env_aff_128 = torch.ones((env.num_envs, 128), dtype=torch.float32, device=env.device)
+            env._grasp_env_s_ax_128 = torch.full((env.num_envs, 128, 1), 0.5, dtype=torch.float32, device=env.device)
+            env._grasp_env_lax_3 = torch.zeros((env.num_envs, 3), dtype=torch.float32, device=env.device)
+            env._grasp_env_ref_ids = env._grasp_asset_cat_ids[env._object_asset_index_per_env].clone()
             sample_env_ref_ids(env, torch.arange(env.num_envs, device=env.device, dtype=torch.long))
             reinit_multi_ref_curriculum(env)
+            print(
+                f"[grasp_score] Loaded intent-agnostic dual-mask pool: {agnostic_pool_path} "
+                f"(assets={n_assets}, k_max={k_max}, geo_mask_prob={env._agnostic_geo_prob:.2f})",
+                flush=True,
+            )
         else:
-            env._grasp_env_ref_ids = env._grasp_asset_cat_ids[env._object_asset_index_per_env].clone()
-            if env._grasp_env_ref_61d is not None:
-                env._grasp_env_ref_61d[:] = env._camp_runner.sample_mode_single_refs(env._grasp_env_ref_ids)
+            if use_single_ref:
+                env._grasp_env_ref_61d = torch.zeros((env.num_envs, 61), dtype=torch.float32, device=env.device)
+            if env._grasp_multi_mode and env._grasp_cat_to_ref_ids is not None:
+                env._grasp_env_ref_ids = torch.zeros(env.num_envs, dtype=torch.long, device=env.device)
+                sample_env_ref_ids(env, torch.arange(env.num_envs, device=env.device, dtype=torch.long))
+                reinit_multi_ref_curriculum(env)
+            else:
+                env._grasp_env_ref_ids = env._grasp_asset_cat_ids[env._object_asset_index_per_env].clone()
+                if env._grasp_env_ref_61d is not None:
+                    env._grasp_env_ref_61d[:] = env._camp_runner.sample_mode_single_refs(env._grasp_env_ref_ids)
     elif env._grasp_scorers_by_cat:
         num_refs = len(env._grasp_scorers_by_cat)
         feats = []
@@ -417,6 +463,31 @@ def init_grasp_scorer(env) -> None:
 def sample_env_ref_ids(env, env_ids: torch.Tensor, fixed_mode_idx: int | None = None) -> None:
     """Sample a candidate reference ID (and optional single-frame 61D expert ref) per env in `env_ids`."""
     if env_ids.numel() == 0:
+        return
+    if getattr(env, "_agnostic_pool_r61", None) is not None:
+        from .obs_utils import _compute_asset_s_ax
+
+        aids = env._object_asset_index_per_env[env_ids]
+        cids = env._grasp_asset_cat_ids[aids]
+        env._grasp_env_ref_ids[env_ids] = cids
+        cnts = env._agnostic_pool_cnt[aids].clamp(min=1)
+        k_idx = (torch.rand(env_ids.numel(), device=env.device) * cnts.float()).long().clamp(max=env._agnostic_pool_r61.shape[1] - 1)
+        k_idx = torch.minimum(k_idx, cnts - 1)
+
+        env._grasp_env_ref_61d[env_ids] = env._agnostic_pool_r61[aids, k_idx]
+        m_sem = env._agnostic_pool_msem[aids, k_idx]  # (n, 128)
+        l_sem = env._agnostic_pool_lsem[aids, k_idx]  # (n, 3)
+        r_idx = torch.randint(0, 3, (env_ids.numel(),), device=env.device)
+        m_geo = env._agnostic_pool_mgeo[aids, k_idx, r_idx]  # (n, 128)
+        l_geo = env._agnostic_pool_lgeo[aids, k_idx, r_idx]  # (n, 3)
+
+        use_geo = (torch.rand(env_ids.numel(), device=env.device) < float(getattr(env, "_agnostic_geo_prob", 0.50)))
+        aff_sub = torch.where(use_geo.unsqueeze(-1), m_geo, m_sem)
+        lax_sub = torch.where(use_geo.unsqueeze(-1), l_geo, l_sem)
+        env._grasp_env_aff_128[env_ids] = aff_sub
+        env._grasp_env_lax_3[env_ids] = lax_sub
+        pts_sub = env._camp_pts_128[aids]  # (n, 128, 3)
+        env._grasp_env_s_ax_128[env_ids] = _compute_asset_s_ax(pts_sub, aff_sub.unsqueeze(-1), local_axis=lax_sub)
         return
     if getattr(env, "_grasp_multi_mode", False):
         cat_to_rids = getattr(env, "_grasp_cat_to_ref_ids", None)
@@ -551,8 +622,11 @@ def score_grasps(env, env_ids: torch.Tensor, record_replay: bool = False) -> dic
         mode_ids = env._grasp_env_ref_ids[env_ids]
         Ro = _quat_to_mat(env.object.data.root_quat_w[env_ids])
         po = env.object.data.root_pos_w[env_ids]
-        aff_idx = mode_ids if env._camp_ref_aff_128.shape[0] > 1 else torch.zeros_like(mode_ids)
-        aff_mask = env._camp_ref_aff_128[aff_idx, asset]
+        if getattr(env, "_grasp_env_aff_128", None) is not None:
+            aff_mask = env._grasp_env_aff_128[env_ids]
+        else:
+            aff_idx = mode_ids if env._camp_ref_aff_128.shape[0] > 1 else torch.zeros_like(mode_ids)
+            aff_mask = env._camp_ref_aff_128[aff_idx, asset]
         custom_ref_61d = (
             env._grasp_env_ref_61d[env_ids]
             if getattr(env, "_grasp_env_ref_61d", None) is not None

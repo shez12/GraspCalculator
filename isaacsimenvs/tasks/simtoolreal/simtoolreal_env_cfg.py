@@ -381,6 +381,10 @@ class RewardCfg:
     grasp_score_bonus_min_mult: float = 1.0
     # Per-episode single-frame 61D reference sampling from each mode's real expert pool (no mean averaging)
     grasp_score_single_ref_sampling: bool = False
+    # Optional intent-agnostic per-asset dual-mask single-frame pool (e.g. rl_22cat_agnostic_pool.pt)
+    grasp_score_agnostic_pool: str = ""
+    # Probability of sampling pure-geometry contact patch mask vs semantic part mask when agnostic pool is active
+    grasp_score_geo_mask_prob: float = 0.50
 
 
 # ----------------------------------------------------------------------------

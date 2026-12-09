@@ -186,6 +186,10 @@ def _env_pointcloud_local_attrs(env) -> tuple[torch.Tensor, torch.Tensor, torch.
     aidx = env._object_asset_index_per_env
     local_pts = asset_pts[aidx]
     local_nrm = asset_nrm[aidx]
+    env_aff = getattr(env, "_grasp_env_aff_128", None)
+    env_sax = getattr(env, "_grasp_env_s_ax_128", None)
+    if env_aff is not None and env_sax is not None:
+        return local_pts, local_nrm, env_aff.unsqueeze(-1), env_sax
     ref_aff = getattr(env, "_obs_ref_afford", None)
     ref_sax = getattr(env, "_obs_ref_s_ax", None)
     ref_ids = getattr(env, "_grasp_env_ref_ids", None)

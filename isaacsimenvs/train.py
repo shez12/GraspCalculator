@@ -55,6 +55,17 @@ def main() -> None:
         default="resume",
         help="resume restores optimizer/rollout/env state; weights starts fresh from model weights.",
     )
+    parser.add_argument(
+        "--init_sigma_range",
+        default="",
+        help="Optional 'lo,hi' tiered initial exploration sigma across SAPG blocks right after loading weights (e.g. '0.16,0.45').",
+    )
+    parser.add_argument(
+        "--critic_warmup_epochs",
+        type=int,
+        default=0,
+        help="Optional number of initial epochs to freeze actor LR=0 while central critic adapts on hot-start.",
+    )
     parser.add_argument("--rl_device", default="cuda:0")
     parser.add_argument("--sim_device", default="cuda:0")
     # --- Video ---
@@ -264,14 +275,65 @@ def main() -> None:
 
         runner.load(agent_cfg)
         runner.reset()
-        runner.run(
-            {
-                "train": not args_cli.test,
-                "play": args_cli.test,
-                "checkpoint": args_cli.checkpoint,
-                "checkpoint_load_mode": args_cli.checkpoint_load_mode,
-            }
-        )
+        if (not args_cli.test) and (args_cli.init_sigma_range or args_cli.critic_warmup_epochs > 0):
+            import torch
+            from rl_games.torch_runner import _restore
+
+            agent = runner.algo_factory.create(runner.algo_name, base_name="run", params=runner.params)
+            _restore(
+                agent,
+                {
+                    "checkpoint": args_cli.checkpoint,
+                    "checkpoint_load_mode": args_cli.checkpoint_load_mode,
+                },
+            )
+            if args_cli.init_sigma_range:
+                lo_s, hi_s = [float(x) for x in args_cli.init_sigma_range.split(",")]
+                with torch.no_grad():
+                    sig_p = agent.model.a2c_network.sigma
+                    # SAPG block 0 = highest entropy/exploration, last block = leader (lowest sigma).
+                    tiers = torch.linspace(hi_s, lo_s, sig_p.shape[0], device=sig_p.device)
+                    sig_p.copy_(torch.log(tiers).unsqueeze(1).expand_as(sig_p))
+                    print(
+                        f"[hotstart] Set tiered initial sigma_exp (explorer->leader) = {sig_p.exp().mean(dim=1).cpu().numpy().round(3)}",
+                        flush=True,
+                    )
+            warmup_ep = int(args_cli.critic_warmup_epochs)
+            if warmup_ep > 0:
+                base_lr = float(agent_cfg["params"]["config"]["learning_rate"])
+                orig_train_epoch = agent.train_epoch
+                orig_opt_step = agent.optimizer.step
+
+                def _noop_step(*a, **kw):
+                    return None
+
+                def _warmup_train_epoch():
+                    cur_ep = int(agent.epoch_num)
+                    if cur_ep < warmup_ep:
+                        agent.optimizer.step = _noop_step
+                        agent.last_lr = 0.0
+                        for pg in agent.optimizer.param_groups:
+                            pg["lr"] = 0.0
+                    elif cur_ep == warmup_ep:
+                        agent.optimizer.step = orig_opt_step
+                        agent.optimizer.state.clear()
+                        agent.last_lr = base_lr
+                        for pg in agent.optimizer.param_groups:
+                            pg["lr"] = base_lr
+                        print(f"[hotstart] Critic warmup done at ep={cur_ep}; unfroze actor lr={base_lr}", flush=True)
+                    return orig_train_epoch()
+
+                agent.train_epoch = _warmup_train_epoch
+            agent.train()
+        else:
+            runner.run(
+                {
+                    "train": not args_cli.test,
+                    "play": args_cli.test,
+                    "checkpoint": args_cli.checkpoint,
+                    "checkpoint_load_mode": args_cli.checkpoint_load_mode,
+                }
+            )
 
     run()
 
