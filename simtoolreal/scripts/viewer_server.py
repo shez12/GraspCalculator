@@ -33,6 +33,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 OUTPUTS_DIR = REPO_ROOT / "outputs"
 ASSETS_DIR = REPO_ROOT / "assets"
 OAKINK_DIR = Path("/home/szc/data/simtoolreal_oakink_assets")
+OAKINK_UNSEEN_DIR = Path("/home/szc/data/simtoolreal_oakink_unseen_assets")
+OAKINK_EXTRA7_DIR = Path("/home/szc/data/simtoolreal_oakink_assets_extra7")
+OAKINK_UNSEEN_EXTRA6_DIR = Path("/home/szc/data/simtoolreal_oakink_unseen_extra6")
 
 GITHUB_RAW_PREFIX = "https://raw.githubusercontent.com/tylerlum/simtoolreal/main/assets/"
 
@@ -40,27 +43,33 @@ _STEP_RE = re.compile(r"step_(\d+)")
 _ROBOT_NAME_RE = re.compile(r'<robot\s+name=\\?"([^"\\]+)')
 
 
-def build_oakink_index(oakink_dir: Path) -> dict[str, str]:
-    """Map URDF `<robot name="...">` -> relative directory under `oakink_dir`."""
-    index: dict[str, str] = {}
-    if not oakink_dir.is_dir():
-        return index
-    for urdf_path in oakink_dir.glob("*/*/*.urdf"):
-        rel_dir = urdf_path.parent.relative_to(oakink_dir).as_posix()
-        cat = urdf_path.parent.parent.name
-        obj_id = urdf_path.parent.name
-        index[f"{cat}_{obj_id}"] = rel_dir
-        try:
-            head = urdf_path.read_text(encoding="utf-8", errors="ignore")[:512]
-            m = _ROBOT_NAME_RE.search(head)
-            if m:
-                index[m.group(1)] = rel_dir
-        except OSError:
-            pass
+def build_oakink_index(oakink_dirs: list[tuple[str, Path]]) -> dict[str, tuple[str, str]]:
+    """Map URDF `<robot name="...">` -> (url_prefix, relative_dir)."""
+    index: dict[str, tuple[str, str]] = {}
+    for url_prefix, oakink_dir in oakink_dirs:
+        if not oakink_dir.is_dir():
+            continue
+        for urdf_path in oakink_dir.glob("*/*/*.urdf"):
+            rel_dir = urdf_path.parent.relative_to(oakink_dir).as_posix()
+            cat = urdf_path.parent.parent.name
+            obj_id = urdf_path.parent.name
+            index.setdefault(f"{cat}_{obj_id}", (url_prefix, rel_dir))
+            try:
+                head = urdf_path.read_text(encoding="utf-8", errors="ignore")[:512]
+                m = _ROBOT_NAME_RE.search(head)
+                if m:
+                    index.setdefault(m.group(1), (url_prefix, rel_dir))
+            except OSError:
+                pass
     return index
 
 
-OAKINK_INDEX = build_oakink_index(OAKINK_DIR)
+OAKINK_INDEX = build_oakink_index([
+    ("/oakink", OAKINK_DIR),
+    ("/oakink_unseen", OAKINK_UNSEEN_DIR),
+    ("/oakink_extra7", OAKINK_EXTRA7_DIR),
+    ("/oakink_unseen_extra6", OAKINK_UNSEEN_EXTRA6_DIR),
+])
 
 
 def _extract_object_name(html_path: Path) -> str:
@@ -113,14 +122,15 @@ def rewrite_viewer_html(raw_html: str) -> str:
 
     # 2. Resolve OakInk object relative mesh filenames (inside JSON-escaped embedded URDF strings)
     names = _ROBOT_NAME_RE.findall(out[:40000])
-    obj_rel_dir = None
+    obj_match = None
     for n in names:
         if n in OAKINK_INDEX:
-            obj_rel_dir = OAKINK_INDEX[n]
+            obj_match = OAKINK_INDEX[n]
             break
 
-    if obj_rel_dir:
-        prefix = f"/oakink/{obj_rel_dir}/"
+    if obj_match:
+        url_prefix, obj_rel_dir = obj_match
+        prefix = f"{url_prefix}/{obj_rel_dir}/"
 
         def _repl_mesh(match: re.Match) -> str:
             quote_esc = match.group(1)  # either `\"` or `"`
@@ -586,6 +596,18 @@ class ViewerHandler(BaseHTTPRequestHandler):
 
         if path.startswith("/oakink/"):
             self._serve_file(OAKINK_DIR, path[len("/oakink/") :])
+            return
+
+        if path.startswith("/oakink_unseen/"):
+            self._serve_file(OAKINK_UNSEEN_DIR, path[len("/oakink_unseen/") :])
+            return
+
+        if path.startswith("/oakink_extra7/"):
+            self._serve_file(OAKINK_EXTRA7_DIR, path[len("/oakink_extra7/") :])
+            return
+
+        if path.startswith("/oakink_unseen_extra6/"):
+            self._serve_file(OAKINK_UNSEEN_EXTRA6_DIR, path[len("/oakink_unseen_extra6/") :])
             return
 
         self._send_bytes(b"Not Found", "text/plain; charset=utf-8", HTTPStatus.NOT_FOUND)
