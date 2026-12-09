@@ -46,7 +46,13 @@ def main() -> None:
     ap.add_argument("--num_envs", type=int, default=1536)
     ap.add_argument("--num_sapg_blocks", type=int, default=6)
     ap.add_argument("--max_minutes", type=float, default=6.0)
-    ap.add_argument("--max_epochs", type=int, default=600)
+    ap.add_argument("--snapshot_minutes", default="2.0", help="Comma-separated wall-clock minutes to save intermediate checkpoints.")
+    ap.add_argument("--thr_max", type=float, default=0.65, help="Max grasp_score curriculum threshold during fast adaptation.")
+    ap.add_argument("--pre_lift_mult", type=float, default=0.0, help="Pre-lift Energy shaping multiplier (env.reward.grasp_score_pre_lift_mult).")
+    ap.add_argument("--hover_height_m", type=float, default=0.0, help="If >0, suspend object this height (m) above table with upward-free air-suspension until lifted or hold_steps.")
+    ap.add_argument("--hover_hold_steps", type=int, default=120, help="Max policy steps (60Hz) to hold air-suspension before releasing to gravity.")
+    ap.add_argument("--label_override", default="", help="Optional override for target label / output folder name.")
+    ap.add_argument("--max_epochs", type=int, default=2000)
     ap.add_argument("--lr", type=float, default=2e-5)
     ap.add_argument("--critic_lr", type=float, default=1.0e-4)
     ap.add_argument("--kl_threshold", type=float, default=0.020)
@@ -97,7 +103,7 @@ def main() -> None:
     from graspcalc.object_centric_amp import OnlineCAMPRunner
 
     target = torch.load(args.target_pt, map_location="cpu", weights_only=False)
-    label = str(target["label"])
+    label = str(args.label_override).strip() if str(args.label_override).strip() else str(target["label"])
     run_dir = Path(args.out_root) / f"fast_adapt_{label}"
     viewer_dir = run_dir / "interactive_viewer"
     viewer_dir.mkdir(parents=True, exist_ok=True)
@@ -167,7 +173,7 @@ def main() -> None:
     env_cfg.termination.tolerance_curriculum_success_threshold = 2.5
     env_cfg.termination.grasp_score_threshold_start = 0.0
     env_cfg.termination.grasp_score_threshold_step = 0.05
-    env_cfg.termination.grasp_score_threshold_max = 0.65
+    env_cfg.termination.grasp_score_threshold_max = float(args.thr_max)
 
     # Skip built-in init_grasp_scorer and attach frozen Energy scorer cleanly for ANY unseen object
     env_cfg.reward.keypoint_rew_scale = 600.0
@@ -181,13 +187,96 @@ def main() -> None:
     env_cfg.reward.grasp_score_interval = 4
     env_cfg.reward.grasp_score_rew_scale = 0.0
     env_cfg.reward.grasp_score_potential_scale = 400.0
-    env_cfg.reward.grasp_score_pre_lift_mult = 0.0
+    env_cfg.reward.grasp_score_pre_lift_mult = float(args.pre_lift_mult)
     env_cfg.reward.grasp_score_bonus_min_mult = 0.40
 
     spec = gym.spec(task)
     mod_name, cls_name = spec.entry_point.split(":")
     env = getattr(importlib.import_module(mod_name), cls_name)(cfg=env_cfg)
     dev = env.device
+
+    # Optional mid-air suspension mode (e.g. suspended scissors so fingers can pierce both loops unobstructed!)
+    if float(args.hover_height_m) > 0.0:
+        hover_h = float(args.hover_height_m)
+        hover_steps = int(args.hover_hold_steps)
+        # Keep lifting threshold comfortable (+5cm above hover height -> 0.65m -> 0.70m inside workspace)
+        env.cfg.reward.lifting_bonus_threshold = 0.10
+        env._hover_pos_w = torch.zeros(n_envs, 3, device=dev, dtype=torch.float32)
+        env._hover_quat_w = torch.zeros(n_envs, 4, device=dev, dtype=torch.float32)
+        env._hover_quat_w[:, 0] = 1.0
+        env._hover_released = torch.zeros(n_envs, dtype=torch.bool, device=dev)
+
+        _orig_reset_idx = env._reset_idx
+        _orig_pre_physics_step = env._pre_physics_step
+
+        def _hover_reset_idx(env_ids):
+            _orig_reset_idx(env_ids)
+            ids = (
+                torch.arange(env.num_envs, device=dev, dtype=torch.long)
+                if env_ids is None
+                else torch.as_tensor(env_ids, device=dev, dtype=torch.long)
+            )
+            if ids.numel() == 0:
+                return
+            pose = torch.cat(
+                [env.object.data.root_pos_w[ids], env.object.data.root_quat_w[ids]],
+                dim=-1,
+            ).clone()
+            pose[:, 2] = pose[:, 2] + hover_h
+            env.object.write_root_pose_to_sim(pose, env_ids=ids)
+            env.object.write_root_velocity_to_sim(torch.zeros(ids.numel(), 6, device=dev), env_ids=ids)
+            env._object_init_z[ids] = pose[:, 2] - env.scene.env_origins[ids, 2]
+            env._hover_pos_w[ids] = pose[:, :3]
+            env._hover_quat_w[ids] = pose[:, 3:7]
+            env._hover_released[ids] = False
+
+        def _hover_pre_physics_step(actions):
+            _orig_pre_physics_step(actions)
+            cur_pos = env.object.data.root_pos_w
+            cur_quat = env.object.data.root_quat_w
+            cur_vel = env.object.data.root_lin_vel_w
+            cur_ang = env.object.data.root_ang_vel_w
+            # Permanently release air-suspension as soon as object is lifted +4.5cm, latched lifted, or hold timeout
+            lifted_up = (cur_pos[:, 2] - env._hover_pos_w[:, 2]) > 0.045
+            env._hover_released |= lifted_up | env._lifted_object | (env.episode_length_buf >= hover_steps)
+            active = ~env._hover_released
+            if not active.any():
+                return
+            mass = env._object_mass.squeeze(-1).clamp(min=0.02)  # (N,)
+            err_p = env._hover_pos_w - cur_pos  # (N, 3)
+            # Unilateral upward-free Z: support from below, zero downward resistance when robot lifts upward!
+            err_z = err_p[:, 2].clamp(min=0.0)
+            damp_z = torch.where(cur_vel[:, 2] < 0.0, -18.0 * cur_vel[:, 2], torch.zeros_like(cur_vel[:, 2]))
+            f_xy = mass.unsqueeze(-1) * (80.0 * err_p[:, :2] - 18.0 * cur_vel[:, :2])
+            f_xy = f_xy.clamp(-2.5, 2.5)
+            f_z_spring = (mass * (80.0 * err_z + damp_z)).clamp(0.0, 3.5)
+            f_z = mass * 9.81 + f_z_spring
+            f_hold = torch.stack([f_xy[:, 0], f_xy[:, 1], f_z], dim=-1)  # (N, 3)
+
+            # Orientation stabilizer (q_err = q_tgt * conj(q_cur), shortest arc)
+            qt = env._hover_quat_w
+            qc = cur_quat
+            we = qt[:, 0] * qc[:, 0] + qt[:, 1] * qc[:, 1] + qt[:, 2] * qc[:, 2] + qt[:, 3] * qc[:, 3]
+            xe = -qt[:, 0] * qc[:, 1] + qt[:, 1] * qc[:, 0] - qt[:, 2] * qc[:, 3] + qt[:, 3] * qc[:, 2]
+            ye = -qt[:, 0] * qc[:, 2] + qt[:, 1] * qc[:, 3] + qt[:, 2] * qc[:, 0] - qt[:, 3] * qc[:, 1]
+            ze = -qt[:, 0] * qc[:, 3] - qt[:, 1] * qc[:, 2] + qt[:, 2] * qc[:, 1] + qt[:, 3] * qc[:, 0]
+            sgn = torch.where(we < 0.0, -1.0, 1.0)
+            e_rot = 2.0 * sgn.unsqueeze(-1) * torch.stack([xe, ye, ze], dim=-1)
+            i_eff = (mass * 0.004).unsqueeze(-1)
+            tau_hold = (i_eff * (90.0 * e_rot - 18.0 * cur_ang)).clamp(-0.15, 0.15)
+
+            act_f = active.float().view(-1, 1, 1)
+            forces = env._object_forces + f_hold.unsqueeze(1) * act_f
+            torques = env._object_torques + tau_hold.unsqueeze(1) * act_f
+            env.object.set_external_force_and_torque(forces=forces, torques=torques, is_global=True)
+
+        env._reset_idx = _hover_reset_idx
+        env._pre_physics_step = _hover_pre_physics_step
+        print(
+            f"[fast_adapt] Enabled mid-air suspension: hover_height={hover_h:.2f}m, hold_steps={hover_steps} "
+            f"(upward-free, releases at +4.5cm lift or {hover_steps/60.0:.2f}s)",
+            flush=True,
+        )
 
     # Attach frozen Energy V3/V4 runner + single target ref
     repo_root = Path("/home/szc/work/newsimtoolreal/simtoolreal")
@@ -321,8 +410,14 @@ def main() -> None:
         sum_phys = np.zeros(n_eval, dtype=np.float64)
         prev_succ = np.zeros(n_eval, dtype=np.int64)
         hit_scores: list[list[float]] = [[] for _ in range(n_eval)]
+        loop_boxes = target.get("loop_boxes", None)
+        ever_l0 = np.zeros(n_eval, dtype=bool)
+        ever_l1 = np.zeros(n_eval, dtype=bool)
+        ever_both = np.zeros(n_eval, dtype=bool)
+        sum_any_l = np.zeros(n_eval, dtype=np.int64)
+        sum_both_l = np.zeros(n_eval, dtype=np.int64)
 
-        viewer_eids = [0, 1, 2] if save_viewers else []
+        viewer_eids = [0, 1, 2, 3] if save_viewers else []
         vframes: dict[int, list[dict[str, Any]]] = {eid: [] for eid in viewer_eids}
 
         for step_i in range(args.eval_max_steps):
@@ -399,6 +494,42 @@ def main() -> None:
                     sum_pur[sub_np] += pu
                     sum_phys[sub_np] += ph
 
+                    # Optional pure-diagnostic TRUE z=0 hole-plane bone-piercing check (zero effect on training/reward!)
+                    if loop_boxes and hasattr(hst, "fingers") and isinstance(hst.fingers, dict):
+                        f_obj = {}
+                        for fn, fpts_w in hst.fingers.items():
+                            # fpts_w: (B, K, 3) -> consecutive joint/tip origins in object canonical frame
+                            f_obj[fn] = torch.einsum("bij,bki->bkj", Ro, fpts_w - po.unsqueeze(1))
+                        in_box_flags = []
+                        for bi, lb in enumerate(loop_boxes):
+                            x0, x1 = lb["x"]; y0, y1 = lb["y"]
+                            cand_fns = ["thumb"] if "thumb" in lb.get("name", "") else [k for k in f_obj if k != "thumb"]
+                            hit_b = torch.zeros(len(sub_t), dtype=torch.bool, device=dev)
+                            for fn in cand_fns:
+                                if fn not in f_obj:
+                                    continue
+                                fp = f_obj[fn]  # (B, K, 3)
+                                p0 = fp[:, :-1, :]  # (B, K-1, 3)
+                                p1 = fp[:, 1:, :]
+                                z0_s = p0[..., 2]
+                                z1_s = p1[..., 2]
+                                cross = ((z0_s <= 0.0) & (z1_s >= 0.0)) | ((z1_s <= 0.0) & (z0_s >= 0.0))
+                                dz = z1_s - z0_s
+                                safe_dz = torch.where(dz.abs() > 1e-7, dz, torch.ones_like(dz))
+                                t_int = (-z0_s / safe_dz).clamp(0.0, 1.0)
+                                px = p0[..., 0] + t_int * (p1[..., 0] - p0[..., 0])
+                                py = p0[..., 1] + t_int * (p1[..., 1] - p0[..., 1])
+                                in_hole = cross & (px >= x0) & (px <= x1) & (py >= y0) & (py <= y1)
+                                hit_b |= in_hole.any(dim=-1)
+                            in_box_flags.append(hit_b.detach().cpu().numpy())
+                        if len(in_box_flags) >= 2:
+                            b0, b1 = in_box_flags[0], in_box_flags[1]
+                            ever_l0[sub_np] |= b0
+                            ever_l1[sub_np] |= b1
+                            ever_both[sub_np] |= (b0 & b1)
+                            sum_any_l[sub_np] += (b0 | b1).astype(np.int64)
+                            sum_both_l[sub_np] += (b0 & b1).astype(np.int64)
+
             if finished.all():
                 break
 
@@ -418,8 +549,8 @@ def main() -> None:
                     hole_urdf_text=hole_txt, object_urdf_path=obj_path, table_urdf_path=tbl_path,
                     hole_urdf_path=hole_path, url_check="skip",
                 )
-                step_num = 1 if "BEFORE" in tag else 2
-                fname = f"step_{step_num:02d}_{tag}_trial{eid}_succ{int(ep_succ[eid])}_v3_{float(peak_v3[eid]):.2f}.html"
+                step_num = 1 if "BEFORE" in tag else (2 if "MID" in tag else 3)
+                fname = f"step_{step_num:02d}_{tag}_trial{eid}_succ{int(ep_succ[eid])}_v4_{float(peak_v3[eid]):.2f}.html"
                 out_p = viewer_dir / fname
                 out_p.write_text(html_str, encoding="utf-8")
                 saved_v.append(str(out_p))
@@ -432,6 +563,26 @@ def main() -> None:
         lm = n_samp > 0
         mean_v3_ep = np.where(lm, sum_v3 / np.maximum(n_samp, 1), np.nan)
         mean_pur_ep = np.where(lm, sum_pur / np.maximum(n_samp, 1), np.nan)
+        loop_stats = None
+        loop_str = ""
+        if loop_boxes:
+            any_frac = np.where(lm, sum_any_l / np.maximum(n_samp, 1), 0.0)
+            both_frac = np.where(lm, sum_both_l / np.maximum(n_samp, 1), 0.0)
+            loop_stats = {
+                "thumb_loop_ever_rate": float(ever_l0.mean()),
+                "finger_loop_ever_rate": float(ever_l1.mean()),
+                "any_loop_ever_rate": float((ever_l0 | ever_l1).mean()),
+                "both_loops_ever_rate": float(ever_both.mean()),
+                "any_loop_lifted_step_frac": float(any_frac[lm].mean()) if lm.any() else 0.0,
+                "both_loops_lifted_step_frac": float(both_frac[lm].mean()) if lm.any() else 0.0,
+            }
+            loop_str = (
+                f" | LOOP(th={loop_stats['thumb_loop_ever_rate']*100:.0f}% "
+                f"fg={loop_stats['finger_loop_ever_rate']*100:.0f}% "
+                f"any={loop_stats['any_loop_ever_rate']*100:.0f}% "
+                f"both={loop_stats['both_loops_ever_rate']*100:.0f}% "
+                f"step_any={loop_stats['any_loop_lifted_step_frac']*100:.0f}%)"
+            )
         res = {
             "tag": tag,
             "tol_m": tol_m,
@@ -449,14 +600,15 @@ def main() -> None:
             "pct_peak_ge_050": float((peak_v3 >= 0.50).mean()),
             "pct_peak_ge_065": float((peak_v3 >= 0.65).mean()),
             "aff_purity": float(mean_pur_ep[lm].mean()) if lm.any() else 0.0,
+            "loop_stats": loop_stats,
             "saved_viewers": saved_v,
         }
         print(
             f"[eval:{tag}] thr={score_thr:.2f} tol={tol_m:.2f} | lift={res['lift_rate']*100:.1f}% "
             f"succ={res['mean_successes']:.2f}/6 done6={res['done6_rate']*100:.1f}% fall={res['fall_rate']*100:.1f}% | "
-            f"pkV3={res['peak_v3_mean']:.3f} meanV3={res['lifted_v3_mean']:.3f} "
+            f"pkV4={res['peak_v3_mean']:.3f} meanV4={res['lifted_v3_mean']:.3f} "
             f"(pk>=0.50:{res['pct_peak_ge_050']*100:.1f}% >=0.65:{res['pct_peak_ge_065']*100:.1f}%) "
-            f"pur={res['aff_purity']:.3f}",
+            f"pur={res['aff_purity']:.3f}{loop_str}",
             flush=True,
         )
         return res
@@ -473,9 +625,11 @@ def main() -> None:
     # =========================================================================
     train_log: list[dict[str, Any]] = []
     t_adapt_start = time.perf_counter()
-    ckpt_2m_base = str(run_dir / "adapted_2min")
+    snap_mins = [float(x) for x in str(args.snapshot_minutes).split(",") if x.strip() and float(x) < float(args.max_minutes)]
+    snap_ckpts = {m: str(run_dir / f"adapted_{int(round(m))}min") for m in snap_mins}
+    snap_saved = {m: False for m in snap_mins}
     ckpt_final_base = str(run_dir / "adapted_final")
-    saved_flags = {"2m": False, "final": False}
+    saved_final = {"done": False}
 
     class FastAdaptObserver(AlgoObserver):
         def __init__(self):
@@ -507,17 +661,18 @@ def main() -> None:
                 }
                 train_log.append(row)
                 print(
-                    f"[adapt +{elapsed_s/60.0:4.2f}m | ep={epoch_num:4d} | fr={frame/1e6:5.2f}M] "
+                    f"[adapt +{elapsed_s/60.0:5.2f}m | ep={epoch_num:4d} | fr={frame/1e6:5.2f}M] "
                     f"succ={succ_m:.2f}/6 lift={lift_m*100:5.1f}% liveScore={v3_m:.3f} thr={thr_v:.2f} tol={tol_v:.3f} lr={cur_lr:.1e}",
                     flush=True,
                 )
-            if (not saved_flags["2m"]) and elapsed_s >= 120.0:
-                saved_flags["2m"] = True
-                self.algo.save(ckpt_2m_base)
-                print(f"[fast_adapt] Saved 2-min snapshot -> {ckpt_2m_base}.pth (ep={epoch_num})", flush=True)
+            for m in snap_mins:
+                if (not snap_saved[m]) and elapsed_s >= m * 60.0:
+                    snap_saved[m] = True
+                    self.algo.save(snap_ckpts[m])
+                    print(f"[fast_adapt] Saved {m:.1f}-min snapshot -> {snap_ckpts[m]}.pth (ep={epoch_num})", flush=True)
             if elapsed_s >= args.max_minutes * 60.0 or epoch_num >= args.max_epochs:
-                if not saved_flags["final"]:
-                    saved_flags["final"] = True
+                if not saved_final["done"]:
+                    saved_final["done"] = True
                     self.algo.save(ckpt_final_base)
                     print(f"[fast_adapt] Reached budget ({elapsed_s/60.0:.2f}m, ep={epoch_num}); saved -> {ckpt_final_base}.pth", flush=True)
                 self.algo.max_epochs = epoch_num
@@ -621,13 +776,17 @@ def main() -> None:
     print(f"\n[fast_adapt] Adaptation finished in {adapt_elapsed_s/60.0:.2f} min -> {adapted_ckpt}", flush=True)
 
     # =========================================================================
-    # 3. AFTER Adaptation (2 min + Final) — exact same deterministic evals + 3D Viewers
+    # 3. AFTER Adaptation (Intermediate Snapshots + Final) — exact same deterministic evals + 3D Viewers
     # =========================================================================
-    mid_2m_6d = mid_2m_strict = None
-    if Path(ckpt_2m_base + ".pth").is_file():
-        print(f"\n[fast_adapt] === MID Adaptation (~2.0 min) on {label} ===", flush=True)
-        mid_2m_6d = eval_checkpoint(ckpt_2m_base + ".pth", tag="MID2M_6D", tol_m=0.04, score_thr=0.0, save_viewers=False)
-        mid_2m_strict = eval_checkpoint(ckpt_2m_base + ".pth", tag="MID2M_STRICT65", tol_m=0.04, score_thr=0.65, save_viewers=False)
+    mid_evals: dict[str, Any] = {}
+    for idx_m, m in enumerate(snap_mins):
+        ck_p = snap_ckpts[m] + ".pth"
+        if Path(ck_p).is_file():
+            m_lbl = f"{int(round(m))}m"
+            print(f"\n[fast_adapt] === MID Adaptation (~{m:.1f} min) on {label} ===", flush=True)
+            save_v_mid = (idx_m == len(snap_mins) - 1 and len(snap_mins) >= 2)
+            mid_evals[f"{m_lbl}_6d"] = eval_checkpoint(ck_p, tag=f"MID{m_lbl}_6D", tol_m=0.04, score_thr=0.0, save_viewers=save_v_mid)
+            mid_evals[f"{m_lbl}_strict65"] = eval_checkpoint(ck_p, tag=f"MID{m_lbl}_STRICT65", tol_m=0.04, score_thr=0.65, save_viewers=False)
 
     print(f"\n[fast_adapt] === AFTER Adaptation ({adapt_elapsed_s/60.0:.2f} min) on {label} ===", flush=True)
     after_free = eval_checkpoint(adapted_ckpt, tag="AFTER_6D", tol_m=0.04, score_thr=0.0, save_viewers=True)
@@ -643,11 +802,11 @@ def main() -> None:
         "energy_bank": args.energy_bank,
         "num_envs": n_envs,
         "lr": args.lr,
+        "thr_max": args.thr_max,
         "adapt_elapsed_s": round(adapt_elapsed_s, 1),
         "before_6d": before_free,
         "before_strict65": before_strict,
-        "mid_2m_6d": mid_2m_6d,
-        "mid_2m_strict65": mid_2m_strict,
+        "mid_evals": mid_evals,
         "after_6d": after_free,
         "after_strict65": after_strict,
         "train_log": train_log,
