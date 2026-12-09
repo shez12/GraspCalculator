@@ -59,7 +59,7 @@
   - `2 min (56 ep)`：`lift=75.0%`、`6D=0.67/6`、`pkV3=0.541`、`meanV3=0.145`、`pk≥0.50: 57.8%`、`pur=0.494`
   - `6 min (156 ep)`：**`lift=87.5%`、`6D=1.27/6`、`pkV3=0.604`、`meanV3=0.220 (3.1×)`、`pk≥0.50: 78.1%`、`pk≥0.65: 35.9%`、`pur=0.623`**（Before/After 3D Viewer 已生成至 `outputs/2026-12-07/fast_adapt_mug_S10001_handle_geo35mm/interactive_viewer/`）。
 
-### Step 2（离线构建 & Energy V4 已完成；22 类 RL 训练已健康启动并运行中）：22 类无意图通用底座 + Energy V4
+### Step 2（已完成并归档，2026-12-09）：22 类无意图通用底座 + Energy V4 + Tier 2 极速后训练 + 剪刀边界诊断
 - **均衡 22 类训练 / 11 类严格零样本留出**（覆盖全几何家族，零虚拟体泄漏）：
   - **Train 22 类（54 资产，`manifest_22cat.json`）**：
     - 原 Seen 10 类：`flashlight, fryingpan, hammer, knife, pincer, power_drill, screwdriver, toothbrush, trigger_sprayer, wrench`
@@ -73,6 +73,7 @@
 - **22 类无意图通用单帧 RL（已完成至 Epoch 30,000 / 2.96B 帧，45.6h，零崩盘/NaN）**：
   - 启动脚本：[run_train_oakink_22cat_agnostic_energy_v4_hotstart_h16_n6144.sh](file:///home/szc/work/graspcalculator/integrations/run_train_oakink_22cat_agnostic_energy_v4_hotstart_h16_n6144.sh)
   - 权重：`outputs/2026-12-07/11-56-18/0_simtoolreal_pointnet_sapg/last/model.pth`（`ep 30,000`；热启动自 `15-41-52/best/model.pth`，`lr=1.5e-5, cv_lr=5e-5, kl_thr=0.014, n=6144`，沿用成熟 SAPG `sigma`；16/22 类满毕业 `thr=0.65 & tol=0.04m`，19/22 类达 `thr=0.65`，~97% 抬起，`4.20/6`）。
+  - **关键工程规律（SAPG 热启动三原则）**：(1) 绝不人为拉宽 SAPG 跨 block `sigma`（跨 block `policy_kl` 会把 `last_lr` 压死到 `1e-6`）；(2) Critic warmup 若需启用须跳过 `optimizer.step()` 并清 state，防止 `lr=0` 积攒陈旧动量导致解冻首步 `KL` 爆炸；(3) 单样本极速后训练恢复底座 `exp_avg_sq`（清零 `exp_avg`）+ 原生 SAPG `sigma`，彻底消除 Epoch-1 KL 冲击。
 - **Phase 2 (`ep 30,000`) 全量双轨验收（已完成，2026-12-09）**：
   1. **11 个严格零样本未见类正面对照（Phase 1 `15-41-52/best` vs Phase 2 `11-56-18/last`，20 物体 × 240 局/Pass，`tol=0.04m`，V3/V4 双向中立打分）**：
      - 报告：[eval_unseen_11cats_p1_vs_p2_ep30000.json](file:///home/szc/work/graspcalculator/reports/eval_unseen_11cats_p1_vs_p2_ep30000.json)
@@ -85,9 +86,18 @@
      - `Geo38_Strict`（零语义标注）：`95.1%` 抬起、`3.16/6`（Seen10 反超至 **`4.47/6` vs `3.98/6`**）、`V4=0.432 (pk=0.612)`、**`sw=95.6%`**、`pur=0.865`、`43.9cm/158°`；
      - 同位姿反事实：`Sem_SyncedCF sw=84.8% (11.68×)`、`Geo38_SyncedCF sw=86.9% (8.12×, 41.1cm/147°)`。
   3. **Tier 2 极速单样本后训练（Phase 2 底座 + Energy V4 + 预条件 Adam `exp_avg_sq`，纯几何 3.5cm mask，5 分钟预算）**：
-     - **`mug/S10001`（握耳）**：`0m: 2.61/6 (done6 34.4%, strict65 1.34/6)` → `2m: 4.20/6 (60.9%)` → **`5m: 5.55/6 (done6 92.2%, lift 98.4%, strict65 2.56/6, pur 0.851)`**；
-     - **`teapot/C13001`（壶嘴侧 15% 局部接触区）**：`0m: 0.20/6 (0%, meanV4 0.092)` → `2m: 1.00/6 (7.8%)` → **`5m: 2.69/6 (done6 29.7%, 13.5×, lift 92.2%, meanV4 0.265, pur 0.662)`**；
-     - **`wineglass/C14001`（杯身 `use`）**：`0m: 0.47/6 (0%)` → `2m: 3.83/6 (done6 56.2%, lift 98.4%, pk≥0.65: 64.1%)` → `5m` 训练达 `5.64/6`（最终确定性评测收尾中）。
+     - **`mug/S10001`（握耳）**：`0m: 2.61/6 (done6 34.4%, strict65 1.34/6)` → `2m: 4.20/6 (60.9%)` → **`5m: 5.55/6 (done6 92.2%, lift 98.4%, strict65 2.56/6, meanV4 0.469, pur 0.851)`**（[报告](file:///home/szc/work/graspcalculator/reports/fast_adapt_p2_mug_S10001_handle_geo35mm.json)）；
+     - **`teapot/C13001`（壶嘴侧 15% 局部接触区）**：`0m: 0.20/6 (0%, meanV4 0.092)` → `2m: 1.00/6 (7.8%)` → **`5m: 2.69/6 (done6 29.7%, 13.5×, lift 92.2%, meanV4 0.265, pur 0.662)`**（[报告](file:///home/szc/work/graspcalculator/reports/fast_adapt_p2_teapot_C13001_spout_geo35mm.json)）；
+     - **`wineglass/C14001`（杯身 `use`）**：`0m: 0.47/6 (0%, strict65 0.02/6, fall 62.5%)` → `2m: 3.83/6 (done6 56.2%, strict65 1.97/6)` → **`5m: 5.52/6 (done6 87.5%, 11.7×, lift 100.0%, strict65 3.31/6 [165×], fall 3.1%, meanV4 0.546, pkV4 0.670, pur 0.825)`**（[报告](file:///home/szc/work/graspcalculator/reports/fast_adapt_p2_wineglass_C14001_use_geo35mm.json)）。
+  4. **薄壁双环拓扑极限诊断与止损（`scissors/Y35037` 精细 31-hull 镂空 CoACD，严格 `z=0` 孔洞平面穿环判定）**：
+     - 资产与目标：新建高精 31-hull 镂空 URDF（`scissors_fine/Y35037`，20.3cm，拇指孔 `28×21mm`、指孔 `52×19mm`，确认 PhysX 碰撞 100% 镂空）+ 真实 OakInk 双指入环参考 `gid=9b22e2544f`；
+     - 3 组递进控制变量快测（均冻结 Energy V4，零 hard-coding）：
+       - **(a) 全把手 `geo25mm` + `pre_lift=0.0`（30m，桌面）**：`lift=100%, 6D=6.00/6 (done6 100%), pkV4=0.824, meanV4=0.738`，但外环捏持、严格 `z=0` 穿环 `0%`（[报告](file:///home/szc/work/graspcalculator/reports/fast_adapt_p2_scissors_Y35037_inloop_geo25mm.json)）；
+       - **(b) Option A 仅双环靠中间内壁（`30/256` 点）+ `pre_lift=0.2`（10m，桌面）**：`lift=100%, 6D=5.94/6 (done6 96.9%), pkV4=0.682`，指骨穿过 `z=0` 洞面仍为 `0%`（无名指在环下方 `-2.0cm` 托举，[报告](file:///home/szc/work/graspcalculator/reports/fast_adapt_p2_scissors_Y35037_optA_medial_prelift02.json)）；
+       - **(c) 悬空 `+13cm`（`--hover_height_m 0.10 --hover_hold_steps 120`，完全无桌面阻挡）+ Option A + 原版 Energy V4（10m）**：`lift=100%, pkV4=0.657 (82.8% ≥ 0.65，单局峰 0.80)`，严格 `z=0` 真穿环仍被优化成 **`0%`**（[报告](file:///home/szc/work/graspcalculator/reports/fast_adapt_p2_scissors_Y35037_hover10cm_optA_v4.json)）；
+     - **GPU CEM 理论上限实锤（真实 Sharpa HA4，严格无穿模 `< 4mm`，3-seed × 60 轮）**：
+       - 现版 Energy V4 下：**完全不穿环 (`non_pierce`) 最高分 `0.9250`（Option A）/ `0.9091`（`geo25mm`）反超真正双指穿环 (`both_pierce`) 最高分 `0.9163` / `0.8297`**；
+     - **根因与决策**：证实不改打分器时无论悬空还是拉高 `thr` 到 `0.85/0.90` 均无法逼出薄壁穿环；根因是 `object_centric_amp.py` 缺少通用的**物体外法向半空间门控 (`obj_front_gate`)** 与相向法向约束，使 `6mm` 薄壁外侧捏合“隔墙点亮”内壁特征。果断止损，保留为论文诚实的薄壁拓扑边界分析，并将 `obj_front_gate` 列为后续 **Energy V5** 通用升级项，当前优先推进 Phase 3。
 
 ---
 
